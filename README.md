@@ -2,9 +2,11 @@
 
 为 Claude Code / Codex CLI 提供镜像加速下载与一键安装的桌面应用，同时也能作为本地 / 远程 Web 服务运行。Tauri + Svelte 5 + Rust。
 
-当前版本：**v0.7.0**
+当前版本：**v0.8.0**
 
-本版重点提升安装可靠性：刷新或断线后恢复后台任务，协调桌面与 Web 的并发安装，改进下载超时、子进程清理和配置原子写入；同时完善 fish PATH、桌面窗口状态恢复，并提供可重复运行的 Docker 验证。完整变更见 [CHANGELOG](CHANGELOG.md)。
+本版重点是安全与稳定性加固：发布流程不再把预发布或旧版本推给自动更新，远程修复项和安装通道收紧为白名单，Web 令牌改走 `#` 片段并对失败限速；同时修复 Windows 特殊字符路径下的 npm 安装、非 UTF-8 配置文件被改写、跨进程写配置丢失修改等问题，下载中断后可跨镜像续传。完整变更见 [CHANGELOG](CHANGELOG.md)。
+
+> v0.8.0 移除了未使用的 Web 接口 `/api/tools/install`、`/ws/progress`、`/api/open-path`，安装请改用 `/api/install-tasks`；显式配置的 Web 访问令牌在本机监听时也需至少 16 位。
 
 > v0.6.0 起，Web 模式默认启用访问令牌与 Host / Origin 校验，安装二进制改为原子替换，远程修复定义只能修改内置白名单内的配置项。macOS 桌面版最低需要 13.3。
 
@@ -36,9 +38,9 @@ GH Release 镜像 + 7 个加速代理
    ┌───────┴───────┐
    ▼               ▼
 src-tauri        installer-web
-（桌面壳）         （Axum + WS + rust-embed）
+（桌面壳）         （Axum + rust-embed）
    │               │
-   │ invoke IPC    │ HTTP + WebSocket
+   │ invoke IPC    │ HTTP
    ▼               ▼
 ┌──────────────────────────────────────────┐
 │ 前端（Svelte + TS）                        │
@@ -57,8 +59,8 @@ src/                          Svelte + TypeScript 前端
     stores.ts                 Svelte stores
     types.ts                  前后端共享类型定义
     services/
-      tauriApi.ts             Tauri 模式：invoke + listen
-      webApi.ts               Web 模式：fetch + WebSocket
+      tauriApi.ts             Tauri 模式：invoke
+      webApi.ts               Web 模式：fetch（进度靠轮询安装任务快照）
     components/               UI 组件
 
 crates/
@@ -82,11 +84,11 @@ crates/
       tools/                  Tool trait + Claude Code / Codex 实现
     fixes.json                故障排查补丁数据源（编译时嵌入 + 远程同源）
 
-  installer-web/              Axum HTTP + WebSocket 服务
+  installer-web/              Axum HTTP 服务
     src/
       main.rs                 路由组装
       routes.rs               /api/* 处理函数
-      ws.rs                   /ws/progress（DownloadProgress 广播）
+      security.rs             令牌鉴权、失败限速、Host / Origin 校验
       static_files.rs         rust-embed 嵌入 dist/
       config.rs               --host / --port / 环境变量
 
@@ -139,13 +141,13 @@ npm run web          # 等价于 cargo run -p installer-web
 
 默认监听 `http://127.0.0.1:3210`。可通过 `--host` / `--port` 或环境变量 `INSTALLER_HOST` / `INSTALLER_PORT` 调整。
 
-未设置 `INSTALLER_TOKEN` 时，服务启动会自动生成随机令牌，并在终端打印 `http://127.0.0.1:3210/?token=…` 链接，用该链接打开即可。服务只接受 Host 为 `127.0.0.1` / `localhost` / `[::1]` 的请求，并拒绝跨源的写操作和 WebSocket 连接，以防御 DNS rebinding。
+未设置 `INSTALLER_TOKEN` 时，服务启动会自动生成随机令牌，并在终端打印 `http://127.0.0.1:3210/#token=…` 链接，用该链接打开即可。令牌放在 `#` 片段里，浏览器不会把它发给服务器，因此不会进入反向代理的访问日志。服务只接受 Host 为 `127.0.0.1` / `localhost` / `[::1]`（以及 `--host` 指定的地址）的请求，并拒绝跨源的写操作，以防御 DNS rebinding。同一地址 1 分钟内令牌校验失败 10 次后，会暂时返回 429。
 
 ### 远程 Web 访问
 
-Web API 新增 `POST /api/install-tasks`（参数与原安装接口相同，立即返回带 `task_id` 的任务）和 `GET /api/install-tasks`（返回 `session_id` 与任务快照）。桌面端对应 `start_install_task` / `list_install_tasks`。旧安装接口和进度 WebSocket 保留兼容，新前端以任务快照关联进度与最终结果。
+安装通过 `POST /api/install-tasks` 提交（立即返回带 `task_id` 的任务），进度和结果通过 `GET /api/install-tasks` 的任务快照轮询获取；桌面端对应 `start_install_task` / `list_install_tasks`。`channel` 只接受 `latest` / `stable`。
 
-绑定非本机地址时必须设置至少 16 位访问令牌，否则服务会拒绝启动：
+访问令牌至少 16 个字符，且不能是同一字符重复或连续字符；绑定非本机地址时必须设置，否则服务会拒绝启动。请用环境变量传入令牌：`--token` 命令行参数会出现在进程列表里，同机其他用户可见。
 
 ```powershell
 $env:INSTALLER_HOST="0.0.0.0"
@@ -156,15 +158,15 @@ npm run web
 
 监听 `0.0.0.0` / `::` 时，浏览器地址栏里使用的 IP 或域名必须通过 `--allowed-host` 或 `INSTALLER_ALLOWED_HOSTS`（逗号分隔，可不带端口）加入白名单，否则请求会被 403 拒绝。
 
-浏览器使用 `http://服务器地址:3210/?token=访问令牌` 首次打开。页面会把令牌保存到当前标签页的 `sessionStorage`，并立即从地址栏移除；API 使用 Bearer 鉴权，WebSocket 使用同一令牌。公网使用时仍应放在 HTTPS 反向代理或 SSH 隧道后，避免明文 HTTP 泄露令牌和 API Key。
+浏览器使用 `http://服务器地址:3210/#token=访问令牌` 首次打开（旧的 `?token=` 形式仍兼容，但查询参数会进入代理日志）。页面会把令牌保存到当前标签页的 `sessionStorage`，并立即从地址栏移除；API 使用 Bearer 鉴权。公网使用时仍应放在 HTTPS 反向代理或 SSH 隧道后，避免明文 HTTP 泄露令牌和 API Key。
 
-> 注意：Web 模式改的是**运行 installer-web 的那台机器**的环境（`~/.local/bin`、PATH、`~/.claude/settings.json`）。在 Docker 中运行时，安装和配置只作用于容器内部，适合隔离验证，不会替宿主机安装 CLI。项目提供[Docker 测试环境](tests/docker/README.md)，不发布生产容器镜像。
+> 注意：Web 模式改的是**运行 installer-web 的那台机器**的环境（`~/.local/bin`、PATH、`~/.claude/settings.json`）。在 Docker 中运行时，安装和配置只作用于容器内部，适合隔离验证，不会替宿主机安装 CLI。项目提供[Docker 测试环境](tests/docker/README.md)，不发布生产容器镜像。配置修复写入的文件也在服务端，所以 Web 界面只显示路径，不提供"打开文件"。
 
-配置修复和 Unix PATH 写入前会保留递增备份：首次为 `.bak`，后续为 `.bak.1`、`.bak.2` 等，只保留最近 5 份；内容没有变化时不写入也不备份。同名配置字段会覆盖，其他字段保持不变。
+配置修复和 Unix PATH 写入前会保留递增备份：首次为 `.bak`，后续为 `.bak.1`、`.bak.2` 等，只保留最近 5 份；内容没有变化时不写入也不备份。同名配置字段会覆盖，其他字段及其顺序保持不变；带 UTF-8 BOM 的文件写回时保留 BOM。不是 UTF-8 编码的文件（如含 GBK 注释的 `.bashrc`）会拒绝修改并提示，不会被改写成乱码。桌面端和 Web 端同时写配置时由跨进程文件锁串行化。
 
 Unix PATH 按当前 shell 选择配置文件。fish 使用 `$XDG_CONFIG_HOME/fish/conf.d/ai-cli-installer.fish`，未设置或使用相对 `XDG_CONFIG_HOME` 时回退到 `~/.config/fish/conf.d/ai-cli-installer.fish`。重新添加会原位更新完整的管理块并保留其它内容；残缺管理块会提示错误。修改后新开终端生效。
 
-下载暂存文件位于 `~/.cache/ai-cli-installer/staging/` 下的任务专属目录。安装完成、失败或取消后自动清理，正在进行的阻塞复制/解压会先完成再释放目录；历史版本遗留的缓存不自动删除。
+下载暂存文件位于 `~/.cache/ai-cli-installer/staging/` 下的任务专属目录。安装完成、失败或取消后自动清理，正在进行的阻塞复制/解压会先完成再释放目录；进程崩溃或被强制结束遗留的目录，会在 24 小时后由下一次安装清理。下载中断时已下载的部分会保留，换镜像后从断点继续，最终仍做 SHA256 校验。
 
 ## 构建
 
