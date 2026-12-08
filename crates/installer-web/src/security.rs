@@ -1,9 +1,13 @@
-//! Request guards for the Web shell: access-token auth, `Host` allow-list
-//! (DNS-rebinding defense) and `Origin` checks for state-changing requests.
+//! Request guards for the Web shell: access-token auth (with a per-client
+//! failure limit), `Host` allow-list (DNS-rebinding defense) and `Origin`
+//! checks for state-changing requests.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -26,11 +30,66 @@ pub(crate) fn token_matches(expected: &str, provided: Option<&str>) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Failed token checks allowed per client address within [`FAILURE_WINDOW`]
+/// before further attempts get `429` until the window ends. Slows online
+/// guessing of a weak operator-chosen token to a crawl.
+const MAX_FAILURES: u32 = 10;
+const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// Bound on tracked addresses, so a flood of spoofed sources can't grow the
+/// map without limit.
+const MAX_TRACKED: usize = 4096;
+
+#[derive(Default)]
+pub(crate) struct AuthLimiter {
+    failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+}
+
+impl AuthLimiter {
+    fn blocked(&self, ip: IpAddr, now: Instant) -> bool {
+        let Ok(map) = self.failures.lock() else {
+            return false;
+        };
+        map.get(&ip).is_some_and(|(count, since)| {
+            *count >= MAX_FAILURES && now.duration_since(*since) < FAILURE_WINDOW
+        })
+    }
+
+    fn record_failure(&self, ip: IpAddr, now: Instant) {
+        let Ok(mut map) = self.failures.lock() else {
+            return;
+        };
+        if map.len() >= MAX_TRACKED {
+            map.retain(|_, (_, since)| now.duration_since(*since) < FAILURE_WINDOW);
+        }
+        let entry = map.entry(ip).or_insert((0, now));
+        if now.duration_since(entry.1) >= FAILURE_WINDOW {
+            *entry = (0, now);
+        }
+        entry.0 = entry.0.saturating_add(1);
+    }
+}
+
 pub(crate) async fn require_auth(
     State(state): State<ServerState>,
     request: Request,
     next: Next,
 ) -> Response {
+    // Behind a reverse proxy every request shares the proxy's address; the
+    // limit then applies to all clients together, which is still the safe
+    // direction.
+    let ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let now = Instant::now();
+    if state.auth_limiter.blocked(ip, now) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "令牌校验失败次数过多，请稍后再试",
+        )
+            .into_response();
+    }
     let provided = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -39,6 +98,7 @@ pub(crate) async fn require_auth(
     if token_matches(&state.access_token, provided) {
         next.run(request).await
     } else {
+        state.auth_limiter.record_failure(ip, now);
         unauthorized()
     }
 }
@@ -87,7 +147,6 @@ impl HostPolicy {
     pub fn check(
         &self,
         method: &Method,
-        path: &str,
         headers: &HeaderMap,
         uri_host: Option<&str>,
     ) -> Result<(), &'static str> {
@@ -99,9 +158,8 @@ impl HostPolicy {
             return Err("Host 不被允许；如需通过其他地址访问，请使用 --allowed-host 添加");
         }
 
-        let needs_origin_check = !matches!(*method, Method::GET | Method::HEAD)
-            || path == "/ws/progress"
-            || headers.contains_key(header::UPGRADE);
+        let needs_origin_check =
+            !matches!(*method, Method::GET | Method::HEAD) || headers.contains_key(header::UPGRADE);
         if needs_origin_check {
             if let Some(origin) = headers.get(header::ORIGIN) {
                 let ok = origin.to_str().is_ok_and(|o| self.origin_allowed(o));
@@ -120,12 +178,7 @@ pub(crate) async fn guard_host_and_origin(
     next: Next,
 ) -> Response {
     let uri_host = request.uri().authority().map(|a| a.as_str().to_owned());
-    match policy.check(
-        request.method(),
-        request.uri().path(),
-        request.headers(),
-        uri_host.as_deref(),
-    ) {
+    match policy.check(request.method(), request.headers(), uri_host.as_deref()) {
         Ok(()) => next.run(request).await,
         Err(message) => (StatusCode::FORBIDDEN, message).into_response(),
     }
@@ -196,29 +249,42 @@ mod tests {
     }
 
     #[test]
+    fn repeated_failures_from_one_address_are_throttled() {
+        let limiter = AuthLimiter::default();
+        let attacker: IpAddr = "10.0.0.9".parse().unwrap();
+        let other: IpAddr = "10.0.0.10".parse().unwrap();
+        let start = Instant::now();
+        for _ in 0..MAX_FAILURES {
+            assert!(!limiter.blocked(attacker, start));
+            limiter.record_failure(attacker, start);
+        }
+        assert!(limiter.blocked(attacker, start));
+        assert!(!limiter.blocked(other, start));
+        // The block lifts once the window has passed.
+        let later = start + FAILURE_WINDOW;
+        assert!(!limiter.blocked(attacker, later));
+        limiter.record_failure(attacker, later);
+        assert!(!limiter.blocked(attacker, later));
+    }
+
+    #[test]
     fn check_combines_host_and_origin_rules() {
         let p = policy();
         let ok_host = (header::HOST, "127.0.0.1:3210");
 
         assert!(p
-            .check(
-                &Method::GET,
-                "/api/tools",
-                &headers(std::slice::from_ref(&ok_host)),
-                None
-            )
+            .check(&Method::GET, &headers(std::slice::from_ref(&ok_host)), None)
             .is_ok());
         assert!(p
             .check(
                 &Method::GET,
-                "/",
                 &headers(&[(header::HOST, "rebind.evil.com:3210")]),
                 None
             )
             .is_err());
-        assert!(p.check(&Method::GET, "/", &HeaderMap::new(), None).is_err());
+        assert!(p.check(&Method::GET, &HeaderMap::new(), None).is_err());
         assert!(p
-            .check(&Method::GET, "/", &HeaderMap::new(), Some("localhost:3210"))
+            .check(&Method::GET, &HeaderMap::new(), Some("localhost:3210"))
             .is_ok());
 
         // Cross-origin GET is allowed (read-only, still token-protected)...
@@ -226,16 +292,14 @@ mod tests {
         assert!(p
             .check(
                 &Method::GET,
-                "/api/tools",
                 &headers(&[ok_host.clone(), cross.clone()]),
                 None
             )
             .is_ok());
-        // ...but not POST or the WebSocket upgrade.
+        // ...but not POST or any protocol upgrade.
         assert!(p
             .check(
                 &Method::POST,
-                "/api/tools/install",
                 &headers(&[ok_host.clone(), cross.clone()]),
                 None
             )
@@ -243,24 +307,16 @@ mod tests {
         assert!(p
             .check(
                 &Method::GET,
-                "/ws/progress",
-                &headers(&[ok_host.clone(), cross]),
+                &headers(&[ok_host.clone(), cross, (header::UPGRADE, "websocket")]),
                 None
             )
             .is_err());
 
         let same = (header::ORIGIN, "http://127.0.0.1:3210");
         assert!(p
-            .check(
-                &Method::POST,
-                "/api/tools/install",
-                &headers(&[ok_host.clone(), same]),
-                None
-            )
+            .check(&Method::POST, &headers(&[ok_host.clone(), same]), None)
             .is_ok());
         // Non-browser clients send no Origin.
-        assert!(p
-            .check(&Method::POST, "/api/path/add", &headers(&[ok_host]), None)
-            .is_ok());
+        assert!(p.check(&Method::POST, &headers(&[ok_host]), None).is_ok());
     }
 }

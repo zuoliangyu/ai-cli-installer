@@ -42,8 +42,7 @@ pub struct NodeInfo {
 
 /// Detect Node + npm. Errors if Node not on PATH or unparseable.
 pub async fn detect_node() -> Result<NodeInfo> {
-    let mut node_cmd = shell_command("node");
-    node_cmd.arg("--version");
+    let mut node_cmd = shell_command("node", ["--version"]);
     let node_out = output_with_timeout(&mut node_cmd, PROBE_TIMEOUT)
         .await
         .map_err(|e| {
@@ -68,8 +67,7 @@ pub async fn detect_node() -> Result<NodeInfo> {
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| AppError::Other(format!("无法解析 Node 版本: {}", node_version)))?;
 
-    let mut npm_cmd = shell_command("npm");
-    npm_cmd.arg("--version");
+    let mut npm_cmd = shell_command("npm", ["--version"]);
     let npm_version = output_with_timeout(&mut npm_cmd, PROBE_TIMEOUT)
         .await
         .ok()
@@ -90,8 +88,7 @@ pub async fn detect_node() -> Result<NodeInfo> {
 pub async fn install_global(package: &str, registry: Option<&str>) -> Result<String> {
     let reg = registry.unwrap_or(DEFAULT_REGISTRY);
 
-    let mut cmd = shell_command("npm");
-    cmd.args(["install", "-g", package, "--registry", reg]);
+    let mut cmd = shell_command("npm", ["install", "-g", package, "--registry", reg]);
     let output = output_with_timeout(&mut cmd, INSTALL_TIMEOUT)
         .await
         .map_err(|e| AppError::Other(format!("启动 npm 失败：{}", e)))?;
@@ -345,8 +342,14 @@ pub async fn install_via_mirror_tarballs(
     // Cache the platform tarball (works for both Claude's separate-package
     // scheme and Codex's version-alias scheme). Paths are passed as OsStr,
     // so non-UTF-8 home directories aren't silently turned into "".
-    let mut cache_cmd = shell_command("npm");
-    cache_cmd.args(["cache", "add"]).arg(&plat_path);
+    let mut cache_cmd = shell_command(
+        "npm",
+        [
+            std::ffi::OsStr::new("cache"),
+            std::ffi::OsStr::new("add"),
+            plat_path.as_os_str(),
+        ],
+    );
     let cache_out = output_with_timeout(&mut cache_cmd, INSTALL_TIMEOUT)
         .await
         .map_err(|e| AppError::Other(format!("npm cache add failed to spawn: {}", e)))?;
@@ -358,11 +361,16 @@ pub async fn install_via_mirror_tarballs(
     }
 
     // Install main, optionalDeps resolved from our cache
-    let mut install_cmd = shell_command("npm");
-    install_cmd
-        .args(["install", "-g"])
-        .arg(&main_path)
-        .args(["--include=optional", "--prefer-offline"]);
+    let mut install_cmd = shell_command(
+        "npm",
+        [
+            std::ffi::OsStr::new("install"),
+            std::ffi::OsStr::new("-g"),
+            main_path.as_os_str(),
+            std::ffi::OsStr::new("--include=optional"),
+            std::ffi::OsStr::new("--prefer-offline"),
+        ],
+    );
     let install_out = output_with_timeout(&mut install_cmd, INSTALL_TIMEOUT)
         .await
         .map_err(|e| AppError::Other(format!("npm install failed to spawn: {}", e)))?;
@@ -380,8 +388,7 @@ pub async fn install_via_mirror_tarballs(
 /// where the installed binary lives (so we can show a sensible install_path).
 pub async fn npm_global_bin() -> Result<String> {
     // npm 9+ removed `npm bin -g`. Use `npm prefix -g` + /bin (Unix) or root (Win).
-    let mut cmd = shell_command("npm");
-    cmd.args(["prefix", "-g"]);
+    let mut cmd = shell_command("npm", ["prefix", "-g"]);
     let prefix_out = output_with_timeout(&mut cmd, PROBE_TIMEOUT)
         .await
         .map_err(|e| AppError::Other(format!("npm prefix -g failed: {}", e)))?;

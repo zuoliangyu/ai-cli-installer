@@ -1,6 +1,7 @@
 import { writable, get } from "svelte/store";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { openExternalUrl } from "./openExternal";
+import { installActive } from "./stores";
 
 declare const __IS_TAURI__: boolean;
 
@@ -111,6 +112,9 @@ export async function downloadAndInstall(): Promise<void> {
   // 防重入：只有「有可用更新」时才开始；下载/安装中再次点击直接忽略。
   const update = pendingUpdate;
   if (get(updateState).status !== "available" || !update) return;
+  // 重启会结束正在运行的安装（npm 全局安装中途被杀可能留下残缺的包），
+  // 按钮在这种情况下已禁用，这里再兜底一次。
+  if (get(installActive)) return;
   patch({ status: "downloading", downloadProgress: 0, errorMessage: null, errorKind: null });
   try {
     const { relaunch } = await import("@tauri-apps/plugin-process");

@@ -69,8 +69,7 @@ pub async fn probe_env() -> EnvProbe {
 }
 
 async fn npm_list_global() -> Option<Value> {
-    let mut cmd = shell_command("npm");
-    cmd.args(["list", "-g", "--json", "--depth=0"]);
+    let mut cmd = shell_command("npm", ["list", "-g", "--json", "--depth=0"]);
     // 有 extraneous / invalid 包时 npm 以非 0 退出但仍输出 JSON，所以不看退出码。
     let output = output_with_timeout(&mut cmd, PROBE_TIMEOUT).await.ok()?;
     serde_json::from_slice(&output.stdout).ok()
@@ -329,8 +328,7 @@ async fn bun_global_bin() -> Option<PathBuf> {
 }
 
 async fn run_path_command(program: &str, args: &[&str]) -> Option<PathBuf> {
-    let mut cmd = shell_command(program);
-    cmd.args(args);
+    let mut cmd = shell_command(program, args);
     let output = output_with_timeout(&mut cmd, PROBE_TIMEOUT).await.ok()?;
     if !output.status.success() {
         return None;

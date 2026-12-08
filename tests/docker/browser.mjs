@@ -50,11 +50,14 @@ async function ready(page) {
 }
 
 async function open(page) {
+  // Same form the server prints: the token rides in the fragment, which the
+  // browser never sends to the server.
   const url = new URL(base);
-  url.searchParams.set("token", token);
+  url.hash = new URLSearchParams({ token }).toString();
   await page.goto(url.href, { waitUntil: "domcontentloaded" });
   await ready(page);
-  assert(!new URL(page.url()).searchParams.has("token"), "The access token must be removed from the URL");
+  const opened = new URL(page.url());
+  assert(!opened.searchParams.has("token") && !opened.hash.includes("token"), "The access token must be removed from the URL");
 }
 
 let browser;
@@ -213,7 +216,7 @@ try {
       const restoredTask = snapshot.tasks.find((entry) => entry.task_id === task.task_id);
       assert(restoredTask, "Reload lost the accepted backend task");
       await ready(page);
-      assert(!new URL(page.url()).searchParams.has("token"));
+      assert(!new URL(page.url()).searchParams.has("token") && !new URL(page.url()).hash.includes("token"));
       assert.equal(submissions.length, 1, "Reload submitted an extra installation");
 
       let completed;

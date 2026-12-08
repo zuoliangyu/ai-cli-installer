@@ -8,7 +8,7 @@ use rust_embed::Embed;
 #[folder = "../../dist"]
 struct Asset;
 
-pub async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
+pub async fn static_handler(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
 
     let mut response = match Asset::get(path).filter(|_| !path.is_empty()) {
@@ -33,13 +33,11 @@ pub async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
         },
     };
 
-    // The Host header has already been checked against the allow-list.
-    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-    apply_security_headers(response.headers_mut(), host);
+    apply_security_headers(response.headers_mut());
     response
 }
 
-fn apply_security_headers(headers: &mut HeaderMap, host: Option<&str>) {
+fn apply_security_headers(headers: &mut HeaderMap) {
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -49,25 +47,19 @@ fn apply_security_headers(headers: &mut HeaderMap, host: Option<&str>) {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    if let Ok(csp) = HeaderValue::from_str(&content_security_policy(host)) {
-        headers.insert(HeaderName::from_static("content-security-policy"), csp);
-    }
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
 }
 
 /// External same-origin scripts only (`/assets/*.js`, `/theme-init.js`); no
 /// inline script. `'unsafe-inline'` styles are needed by Svelte transitions.
-/// `ws:`/`wss:` to the current host are listed explicitly because older
-/// WebKit doesn't treat them as `'self'`.
-fn content_security_policy(host: Option<&str>) -> String {
-    let ws = host
-        .map(|h| format!(" ws://{h} wss://{h}"))
-        .unwrap_or_default();
-    format!(
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-         img-src 'self' data:; font-src 'self' data:; connect-src 'self'{ws}; \
-         object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-    )
-}
+/// The page only talks to same-origin HTTP APIs (no WebSocket).
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
+     style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; \
+     connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; \
+     frame-ancestors 'none'";
 
 #[cfg(test)]
 mod tests {
@@ -76,13 +68,13 @@ mod tests {
     #[test]
     fn security_headers_are_set() {
         let mut headers = HeaderMap::new();
-        apply_security_headers(&mut headers, Some("127.0.0.1:3210"));
+        apply_security_headers(&mut headers);
         assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
         assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
         let csp = headers["content-security-policy"].to_str().unwrap();
         assert!(csp.contains("frame-ancestors 'none'"));
         assert!(csp.contains("script-src 'self';"));
-        assert!(csp.contains("ws://127.0.0.1:3210"));
+        assert!(csp.contains("connect-src 'self';"));
     }
 }

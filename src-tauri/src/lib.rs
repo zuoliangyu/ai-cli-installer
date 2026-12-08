@@ -43,7 +43,6 @@ pub fn run() {
             commands::list_tools,
             commands::list_mirrors,
             commands::probe_mirrors,
-            commands::install_tool,
             commands::start_install_task,
             commands::list_install_tasks,
             commands::check_path_status,

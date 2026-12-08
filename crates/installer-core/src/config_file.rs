@@ -31,8 +31,25 @@ pub fn write_with_backup(path: &Path, content: impl AsRef<[u8]>) -> std::io::Res
     Ok(())
 }
 
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// How long to wait for another installer process (desktop vs Web) that is
+/// in the middle of its own config write.
+const CROSS_PROCESS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Strip a leading UTF-8 BOM (Notepad and some Windows editors add one).
+pub(crate) fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
+}
+
 /// Read `path` (as `None` when missing), let `edit` compute the new content,
-/// and write it back — all under [`CONFIG_WRITE_LOCK`].
+/// and write it back — all under [`CONFIG_WRITE_LOCK`] plus a per-user file
+/// lock shared with other installer processes.
+///
+/// `edit` sees the text without a UTF-8 BOM; if the file had one it is put
+/// back on write. Files that are not valid UTF-8 are refused instead of
+/// being rewritten lossily (that would turn every non-UTF-8 byte into
+/// U+FFFD for good).
 ///
 /// `edit` returns `Ok(None)` for "nothing to change". Returns `Ok(true)`
 /// when the file was actually rewritten.
@@ -44,6 +61,10 @@ where
     let _guard = CONFIG_WRITE_LOCK
         .lock()
         .map_err(|_| std::io::Error::other("config write lock poisoned"))?;
+    // The in-process mutex doesn't stop the desktop app and the Web server
+    // (or an install in one of them auto-applying a fix) from interleaving
+    // their read-modify-write cycles on the same file.
+    let _process_guard = lock_across_processes()?;
 
     // Follow a symlinked config (dotfile managers) so the rename below
     // replaces the real file instead of the link.
@@ -53,13 +74,26 @@ where
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    let current_text = current
-        .as_deref()
-        .map(|b| String::from_utf8_lossy(b).into_owned());
+    let had_bom = current.as_deref().is_some_and(|b| b.starts_with(UTF8_BOM));
+    let current_text = match current.as_deref() {
+        None => None,
+        Some(bytes) => Some(std::str::from_utf8(bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} 不是 UTF-8 编码，为避免损坏其中的内容已停止修改；请先把它转换为 UTF-8 再重试",
+                    target.display()
+                ),
+            )
+        })?),
+    };
 
-    let Some(new_content) = edit(current_text.as_deref())? else {
+    let Some(mut new_content) = edit(current_text.map(strip_bom))? else {
         return Ok(false);
     };
+    if had_bom && !new_content.starts_with(UTF8_BOM) {
+        new_content.splice(0..0, UTF8_BOM.iter().copied());
+    }
     if current.as_deref() == Some(new_content.as_slice()) {
         return Ok(false);
     }
@@ -73,6 +107,46 @@ where
     }
     atomic_write(&target, &new_content)?;
     Ok(true)
+}
+
+/// Per-user lock file shared by every installer process. Held only for the
+/// duration of one config write, so waiting is short; it is separate from
+/// the operation lock, which an install holds for minutes.
+fn lock_across_processes() -> std::io::Result<Option<std::fs::File>> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(None);
+    };
+    lock_file_at(&home.join(".ai-cli-installer").join("config.lock"))
+}
+
+fn lock_file_at(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Never unlink the lock file: a new inode would let two processes each
+    // hold "the" lock.
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    let deadline = std::time::Instant::now() + CROSS_PROCESS_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "另一个 AI CLI Installer 进程正在写配置文件，请稍后重试",
+                ))
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
 }
 
 fn resolve_symlink(path: &Path) -> std::io::Result<PathBuf> {
@@ -318,6 +392,54 @@ mod tests {
         })
         .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn non_utf8_file_is_refused_and_left_untouched() {
+        let dir = scratch_dir("non-utf8");
+        let path = dir.join(".bashrc");
+        // GBK-encoded "中文" comment
+        let original = b"# \xD6\xD0\xCE\xC4\nexport A=1\n".to_vec();
+        std::fs::write(&path, &original).unwrap();
+        let result = update_with_backup(&path, |cur| {
+            Ok::<_, std::io::Error>(Some(format!("{}\nexport B=2\n", cur.unwrap()).into_bytes()))
+        });
+        let err = result.expect_err("non-UTF-8 config must not be rewritten");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(!path.with_extension("bak").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bom_is_hidden_from_edit_and_preserved_on_write() {
+        let dir = scratch_dir("bom");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, b"\xEF\xBB\xBF{}").unwrap();
+        update_with_backup(&path, |cur| {
+            assert_eq!(cur, Some("{}"));
+            Ok::<_, std::io::Error>(Some(b"{\"a\":1}".to_vec()))
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xEF\xBB\xBF{\"a\":1}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cross_process_lock_file_is_exclusive() {
+        let dir = scratch_dir("config-lock");
+        let lock = dir.join("config.lock");
+        let held = lock_file_at(&lock).unwrap().unwrap();
+        // A second handle stands in for another process.
+        let other = std::fs::File::options().write(true).open(&lock).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        assert!(other.try_lock().is_ok());
+        drop(other);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

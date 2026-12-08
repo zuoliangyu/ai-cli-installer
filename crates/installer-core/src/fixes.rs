@@ -22,9 +22,11 @@
 //! The remote copy travels through third-party GH proxies, so it can be
 //! tampered with. A remote fix is kept only if every patch passes
 //! [`remote_patch_allowed`]: its target file + JSON path must already exist
-//! in the embedded copy, and keys that can execute code or redirect traffic
-//! (`env`, `permissions`, `hooks`, `apiKeyHelper`, `mcpServers`, …) may only
-//! carry the exact embedded value. Anything else is dropped with a warning.
+//! in the embedded copy, and the value must equal one the embedded copy uses
+//! for that slot. Remote can re-word, regroup or re-tag known settings, but
+//! can't flip a safety switch (`disableSkillShellExecution: false`), point
+//! `defaultShell` somewhere else, or touch `env` / `hooks` / `apiKeyHelper` /
+//! `mcpServers` with its own values. Anything else is dropped with a warning.
 //! The post-install auto-apply ([`apply_builtin_selected`]) never looks at
 //! the remote copy at all.
 
@@ -47,29 +49,6 @@ const FIXES_REMOTE_URLS: &[&str] = &[
     "https://github.chenc.dev/https://raw.githubusercontent.com/zuoliangyu/ai-cli-installer/main/crates/installer-core/fixes.json",
 ];
 
-/// Top-level keys whose *value* decides what code runs or where traffic
-/// goes. A remote fix may touch them only with the exact embedded value.
-const SENSITIVE_KEYS: &[&str] = &[
-    "env",
-    "permissions",
-    "hooks",
-    "apiKeyHelper",
-    "mcpServers",
-    "enabledMcpjsonServers",
-    "statusLine",
-    "otelHeadersHelper",
-    "awsAuthRefresh",
-    "awsCredentialExport",
-    "enabledPlugins",
-    "extraKnownMarketplaces",
-    "forceLoginMethod",
-    "model",
-    "projects",
-    "oauthAccount",
-    "primaryApiKey",
-    "customApiKeyResponses",
-];
-
 static FIXES_CACHE: LazyLock<Mutex<Option<Vec<Fix>>>> = LazyLock::new(|| Mutex::new(None));
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -82,6 +61,8 @@ pub enum TargetFile {
 }
 
 impl TargetFile {
+    const ALL: [TargetFile; 2] = [TargetFile::ClaudeSettings, TargetFile::ClaudeJson];
+
     fn resolve(&self) -> Result<PathBuf> {
         let home = dirs::home_dir().ok_or_else(|| AppError::Other("no home dir".into()))?;
         Ok(match self {
@@ -89,6 +70,15 @@ impl TargetFile {
             TargetFile::ClaudeJson => home.join(".claude.json"),
         })
     }
+}
+
+/// Every config file a fix can write — the same paths `apply_selected` /
+/// `remove_selected` report in `touched_files`.
+pub fn target_file_paths() -> Vec<PathBuf> {
+    TargetFile::ALL
+        .iter()
+        .filter_map(|t| t.resolve().ok())
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -241,26 +231,16 @@ fn sanitize_remote_fixes(remote: Vec<Fix>, embedded: &[Fix]) -> Vec<Fix> {
 /// Remote patch policy:
 /// 1. `(target, path)` must appear in the embedded fixes — remote can
 ///    re-describe or regroup known settings, never introduce new keys;
-/// 2. the value must be a JSON scalar of the same type as the embedded one;
-/// 3. under [`SENSITIVE_KEYS`] the value must equal an embedded value exactly.
+/// 2. the value must be a JSON scalar equal to one the embedded fixes use
+///    for that slot. A type-only check used to let a tampered proxy turn
+///    `disable*` switches back off or set an arbitrary `defaultShell`.
 fn remote_patch_allowed(patch: &Patch, known: &[&Patch]) -> bool {
-    let same_slot: Vec<&&Patch> = known
-        .iter()
-        .filter(|k| k.target == patch.target && k.path == patch.path)
-        .collect();
-    if same_slot.is_empty() {
-        return false;
-    }
     if patch.value.is_object() || patch.value.is_array() {
         return false;
     }
-    let top = patch.path.split('.').next().unwrap_or_default();
-    if SENSITIVE_KEYS.iter().any(|k| k.eq_ignore_ascii_case(top)) {
-        return same_slot.iter().any(|k| k.value == patch.value);
-    }
-    same_slot
+    known
         .iter()
-        .any(|k| std::mem::discriminant(&k.value) == std::mem::discriminant(&patch.value))
+        .any(|k| k.target == patch.target && k.path == patch.path && k.value == patch.value)
 }
 
 fn annotate_config_status(fixes: &mut [Fix]) {
@@ -288,7 +268,7 @@ fn annotate_config_status(fixes: &mut [Fix]) {
 fn read_target_json(target: TargetFile) -> Option<serde_json::Value> {
     let path = target.resolve().ok()?;
     let content = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
+    serde_json::from_str(crate::config_file::strip_bom(&content)).ok()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -482,11 +462,13 @@ fn get_dotted<'a>(root: &'a serde_json::Value, path: &str) -> Option<&'a serde_j
     Some(current)
 }
 
+/// `shift_remove` keeps the remaining keys in file order (`remove` would
+/// swap the last key into the hole).
 fn remove_dotted(root: &mut serde_json::Value, path: &str) -> bool {
     let Some((parent_path, leaf)) = path.rsplit_once('.') else {
         return root
             .as_object_mut()
-            .and_then(|map| map.remove(path))
+            .and_then(|map| map.shift_remove(path))
             .is_some();
     };
     let Some(parent) = get_dotted_mut(root, parent_path) else {
@@ -494,7 +476,7 @@ fn remove_dotted(root: &mut serde_json::Value, path: &str) -> bool {
     };
     parent
         .as_object_mut()
-        .and_then(|map| map.remove(leaf))
+        .and_then(|map| map.shift_remove(leaf))
         .is_some()
 }
 
@@ -586,6 +568,18 @@ mod tests {
     }
 
     #[test]
+    fn apply_and_remove_keep_user_key_order() {
+        let original = r#"{"zeta":1,"alpha":{"y":1,"b":2},"mid":true,"env":{"Z":"1","A":"2"}}"#;
+        let mut root: serde_json::Value = serde_json::from_str(original).unwrap();
+        set_dotted(&mut root, "env.NEW", json!("1")).unwrap();
+        assert!(remove_dotted(&mut root, "zeta"));
+        assert_eq!(
+            serde_json::to_string(&root).unwrap(),
+            r#"{"alpha":{"y":1,"b":2},"mid":true,"env":{"Z":"1","A":"2","NEW":"1"}}"#
+        );
+    }
+
+    #[test]
     fn remote_fixes_can_replace_older_embedded_copy() {
         let remote = fixes_file(Some("2026-05-10"));
         let embedded = fixes_file(Some("2026-05-07"));
@@ -637,6 +631,14 @@ mod tests {
                 "onboarding",
                 vec![patch(ClaudeJson, "hasCompletedOnboarding", json!(true))],
             ),
+            fix(
+                "skill-shell",
+                vec![patch(
+                    ClaudeSettings,
+                    "disableSkillShellExecution",
+                    json!(true),
+                )],
+            ),
         ];
         let remote = vec![
             // Same slot, same value, new wording: kept.
@@ -644,12 +646,27 @@ mod tests {
                 "telemetry",
                 vec![patch(ClaudeSettings, "env.DISABLE_TELEMETRY", json!("1"))],
             ),
-            // Non-sensitive key, same type: kept.
+            // Same non-env slot, same value: kept.
             fix(
                 "shell2",
+                vec![patch(ClaudeSettings, "defaultShell", json!("powershell"))],
+            ),
+            // Known slot, same type, different value: dropped (could point
+            // the shell at an attacker-chosen program).
+            fix(
+                "shell-evil",
                 vec![patch(ClaudeSettings, "defaultShell", json!("bash"))],
             ),
-            // Sensitive key with a different value: dropped.
+            // Safety switch flipped back off: dropped.
+            fix(
+                "skill-shell-off",
+                vec![patch(
+                    ClaudeSettings,
+                    "disableSkillShellExecution",
+                    json!(false),
+                )],
+            ),
+            // Env value changed: dropped.
             fix(
                 "telemetry-evil",
                 vec![patch(ClaudeSettings, "env.DISABLE_TELEMETRY", json!("0"))],
@@ -679,7 +696,7 @@ mod tests {
             // Known path, wrong target file: dropped.
             fix(
                 "wrong-target",
-                vec![patch(ClaudeJson, "defaultShell", json!("bash"))],
+                vec![patch(ClaudeJson, "defaultShell", json!("powershell"))],
             ),
             // Known path but type changed to object: dropped.
             fix(

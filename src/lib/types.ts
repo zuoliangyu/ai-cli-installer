@@ -132,8 +132,6 @@ export interface PathStatus {
 
 export type PathScope = "system" | "user";
 
-export type UnlistenFn = () => void;
-
 /** 增量日志拉取结果。`next` 是下一行的序号，下次请求原样传回；
  * `reset` 为 true 时应替换本地全部行（后端日志被截断/重启），否则追加。 */
 export interface LogChunk {
@@ -148,12 +146,6 @@ export interface LogChunk {
 export interface ApiTransport {
   listTools(): Promise<ToolDescriptor[]>;
   probeMirrors(): Promise<MirrorProbe[]>;
-  installTool(
-    toolId: string,
-    channel: Channel,
-    method: InstallMethod,
-    mirror: string | null
-  ): Promise<InstallReport>;
   startInstallTask(
     toolId: string,
     channel: Channel,
@@ -166,8 +158,6 @@ export interface ApiTransport {
   applyFixes(fixIds: string[]): Promise<ApplyFixReport>;
   removeFixes(fixIds: string[]): Promise<RemoveFixReport>;
   openPath(path: string): Promise<void>;
-  /** 订阅下载进度；返回的函数用于主动取消订阅。 */
-  subscribeProgress(cb: (p: DownloadProgress) => void): Promise<UnlistenFn>;
   checkPathStatus(toolId: string): Promise<PathStatus>;
   addToPath(toolId: string, scope: PathScope): Promise<void>;
   removeFromPath(toolId: string, scope: PathScope): Promise<void>;

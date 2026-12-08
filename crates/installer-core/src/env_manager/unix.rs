@@ -39,8 +39,16 @@ pub async fn status(dir: &Path) -> Result<PathStatus> {
     let shell = std::env::var("SHELL").ok();
     // Fish only reads its own snippet; an old .profile marker doesn't count.
     let in_user_path = rc_files(shell.as_deref())?.iter().any(|p| {
-        std::fs::read_to_string(p)
-            .map(|s| matches!(rc_block::strip_marker_block(&s), Strip::Removed(_)))
+        // Lossy is fine for detection (the markers are ASCII); a non-UTF-8
+        // comment elsewhere in the file must not hide our block.
+        std::fs::read(p)
+            .map(|b| {
+                let s = String::from_utf8_lossy(&b);
+                matches!(
+                    rc_block::strip_marker_block(crate::config_file::strip_bom(&s)),
+                    Strip::Removed(_)
+                )
+            })
             .unwrap_or(false)
     });
 
@@ -71,13 +79,23 @@ pub async fn add(dir: &Path, scope: PathScope) -> Result<()> {
     }
     let shell = std::env::var("SHELL").ok();
     let block = rc_block::path_block(&dir.to_string_lossy(), shell.as_deref());
+    // Keep going past a file we refuse to touch (e.g. not UTF-8) so the
+    // other shells still get the block, then report what was skipped.
+    let mut failed: Vec<String> = Vec::new();
     for rc in rc_files(shell.as_deref())? {
         // Read + append + write happens under the config lock in one go.
-        crate::config_file::update_with_backup(&rc, |existing| {
+        if let Err(e) = crate::config_file::update_with_backup(&rc, |existing| {
             rc_block::append_block(existing.unwrap_or(""), &block)
                 .map(|updated| updated.map(String::into_bytes))
-        })
-        .map_err(|e| AppError::Other(format!("write {}: {}", rc.display(), e)))?;
+        }) {
+            failed.push(format!("{}: {}", rc.display(), e));
+        }
+    }
+    if !failed.is_empty() {
+        return Err(AppError::Other(format!(
+            "以下文件未能写入 PATH：\n{}",
+            failed.join("\n")
+        )));
     }
     Ok(())
 }
@@ -90,12 +108,19 @@ pub async fn remove(dir: &Path, scope: PathScope) -> Result<()> {
     }
     let _ = dir; // signature parity with windows
     let mut incomplete: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
     let shell = std::env::var("SHELL").ok();
     for rc in rc_files(shell.as_deref())? {
-        if !rc.exists() {
+        // Only files that actually carry our marker need a rewrite; checking
+        // first (lossily — markers are ASCII) keeps an unrelated non-UTF-8
+        // rc file from failing the whole removal.
+        let has_marker = std::fs::read(&rc)
+            .map(|b| String::from_utf8_lossy(&b).contains(rc_block::MARKER_BEGIN))
+            .unwrap_or(false);
+        if !has_marker {
             continue;
         }
-        crate::config_file::update_with_backup(&rc, |content| {
+        let result = crate::config_file::update_with_backup(&rc, |content| {
             Ok::<_, std::io::Error>(match content.map(rc_block::strip_marker_block) {
                 Some(Strip::Removed(new)) => Some(new.into_bytes()),
                 Some(Strip::Incomplete) => {
@@ -108,8 +133,16 @@ pub async fn remove(dir: &Path, scope: PathScope) -> Result<()> {
                 }
                 Some(Strip::NotFound) | None => None,
             })
-        })
-        .map_err(|e| AppError::Other(format!("write {}: {}", rc.display(), e)))?;
+        });
+        if let Err(e) = result {
+            failed.push(format!("{}: {}", rc.display(), e));
+        }
+    }
+    if !failed.is_empty() {
+        return Err(AppError::Other(format!(
+            "以下文件未能移除 PATH 标记块：\n{}",
+            failed.join("\n")
+        )));
     }
     if !incomplete.is_empty() {
         return Err(AppError::Other(format!(

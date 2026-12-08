@@ -1,29 +1,20 @@
 //! Thin Tauri command shell. Every command delegates to `installer_core` and
-//! merely adapts Tauri-specific concerns: `AppHandle::emit` for download
-//! progress, IPC argument decoding (camelCase JSON ↔ Rust snake_case), and
-//! `Result<T, AppError>` serialization.
+//! merely adapts Tauri-specific concerns: IPC argument decoding (camelCase
+//! JSON ↔ Rust snake_case) and `Result<T, AppError>` serialization. Install
+//! progress is read by polling `list_install_tasks`.
 
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use tauri::State;
 
 use installer_core::env_manager::{PathScope, PathStatus};
 use installer_core::fixes::{ApplyReport, Fix, RemoveReport};
 use installer_core::install_tasks::{InstallTask, TaskSnapshot};
 use installer_core::mirrors::{MirrorList, MirrorProbe};
 use installer_core::npm_installer::NodeInfo;
-use installer_core::progress::{DownloadProgress, ProgressCallback};
-use installer_core::tools::{InstallMethod, InstallReport, ToolDescriptor};
+use installer_core::tools::{InstallMethod, ToolDescriptor};
 use installer_core::{app_state, AppState, Result};
 
 use crate::log_buffer::{LogBuffer, LogChunk};
-
-/// Wrap the Tauri `AppHandle` as a `ProgressCallback` that emits
-/// `download-progress` events to the front-end window.
-fn progress_for_app(app: AppHandle) -> ProgressCallback {
-    Arc::new(move |p: DownloadProgress| {
-        let _ = app.emit("download-progress", p);
-    })
-}
 
 #[tauri::command]
 pub async fn list_tools(state: State<'_, Arc<AppState>>) -> Result<Vec<ToolDescriptor>> {
@@ -38,19 +29,6 @@ pub async fn list_mirrors(state: State<'_, Arc<AppState>>) -> Result<MirrorList>
 #[tauri::command]
 pub async fn probe_mirrors(state: State<'_, Arc<AppState>>) -> Result<Vec<MirrorProbe>> {
     app_state::probe_mirrors(&state).await
-}
-
-#[tauri::command]
-pub async fn install_tool(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    tool_id: String,
-    channel: Option<String>,
-    method: Option<InstallMethod>,
-    mirror: Option<String>,
-) -> Result<InstallReport> {
-    let progress = progress_for_app(app);
-    app_state::install_tool(&state, progress, &tool_id, channel, method, mirror).await
 }
 
 #[tauri::command]

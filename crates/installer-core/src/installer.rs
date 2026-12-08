@@ -8,6 +8,12 @@ use crate::error::{AppError, Result};
 
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
+/// A staging directory untouched for this long belongs to a process that
+/// died mid-install (crash, killed, window closed): cleanup via `Drop` never
+/// ran. Installs are bounded by `INSTALL_TIMEOUT` (10 min), so a day leaves
+/// a wide margin for another process's live stage.
+const STALE_STAGE_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// One install's private files; clones keep them alive across blocking work.
 #[derive(Clone)]
 pub struct TempStage(Arc<StageDirectory>);
@@ -17,8 +23,9 @@ struct StageDirectory(PathBuf);
 impl TempStage {
     pub fn new() -> Result<Self> {
         let home = dirs::home_dir().ok_or_else(|| AppError::Other("no home dir".into()))?;
-        Self::in_dir(&home.join(".cache").join("ai-cli-installer").join("staging"))
-            .map_err(AppError::Io)
+        let root = home.join(".cache").join("ai-cli-installer").join("staging");
+        sweep_stale_stages(&root, STALE_STAGE_AGE);
+        Self::in_dir(&root).map_err(AppError::Io)
     }
 
     fn in_dir(root: &Path) -> std::io::Result<Self> {
@@ -55,7 +62,8 @@ impl Drop for StageDirectory {
             Err(_) => {}
         }
         // Cancelled Windows file I/O/process termination may release handles shortly later.
-        // Retry only this uniquely-created directory, never scan or prune existing caches.
+        // Retry only this uniquely-created directory; leftovers from dead
+        // processes are handled by `sweep_stale_stages` on the next install.
         let path = self.0.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("installer-stage-cleanup".into())
@@ -74,6 +82,46 @@ impl Drop for StageDirectory {
             })
         {
             tracing::warn!("start staging cleanup for {}: {error}", self.0.display());
+        }
+    }
+}
+
+/// Remove staging directories (named `<pid>-<nonce>-<seq>` by
+/// [`TempStage::in_dir`]) that haven't been modified for `max_age`. Only
+/// entries matching that naming scheme are touched; failures are logged and
+/// ignored.
+fn sweep_stale_stages(root: &Path, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let looks_like_stage = name.to_str().is_some_and(|n| {
+            let parts: Vec<&str> = n.split('-').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !looks_like_stage {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let stale = meta.is_dir()
+            && meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= max_age);
+        if stale {
+            let path = entry.path();
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => tracing::info!("removed stale staging dir {}", path.display()),
+                Err(e) => tracing::warn!("remove stale staging dir {}: {e}", path.display()),
+            }
         }
     }
 }
@@ -334,6 +382,27 @@ fn is_stale_name(n: &str, old_prefix: &str, tmp_prefix: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sweep_removes_only_stale_stage_directories() {
+        let root = TempStage::in_dir(&std::env::temp_dir()).unwrap();
+        let stage = root.path().join("123-456-7");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join("leftover.bin"), b"x").unwrap();
+        for keep in ["keep-me", "1-2", "a-b-c"] {
+            std::fs::create_dir(root.path().join(keep)).unwrap();
+        }
+        std::fs::write(root.path().join("9-9-9"), b"file, not dir").unwrap();
+
+        // Fresh directories survive a normal sweep.
+        sweep_stale_stages(root.path(), STALE_STAGE_AGE);
+        assert!(stage.exists());
+
+        sweep_stale_stages(root.path(), std::time::Duration::ZERO);
+        assert!(!stage.exists());
+        for keep in ["keep-me", "1-2", "a-b-c", "9-9-9"] {
+            assert!(root.path().join(keep).exists(), "{keep}");
+        }
+    }
     #[test]
     fn temp_stages_are_unique_and_cleanup_only_their_own_files() {
         let root = TempStage::in_dir(&std::env::temp_dir()).unwrap();

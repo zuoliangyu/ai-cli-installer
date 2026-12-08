@@ -1,15 +1,13 @@
-//! Web-mode transport. Hits the Axum HTTP routes exposed by `installer-web`
-//! and subscribes to download progress through `/ws/progress`. 与
-//! `tauriApi.ts` 一样实现 `ApiTransport`，由 `../api.ts` 在运行时选择；
-//! store 写入统一在 `../api.ts`，这里只负责传输。
+//! Web-mode transport. Hits the Axum HTTP routes exposed by `installer-web`;
+//! install progress comes from polling the install-task snapshot (see
+//! `../installTasks.ts`). 与 `tauriApi.ts` 一样实现 `ApiTransport`，由
+//! `../api.ts` 在运行时选择；store 写入统一在 `../api.ts`，这里只负责传输。
 
 import type {
   ApiTransport,
   ToolDescriptor,
-  InstallReport,
   InstallTask,
   InstallTaskSnapshot,
-  DownloadProgress,
   MirrorProbe,
   PathStatus,
   NodeInfo,
@@ -17,33 +15,36 @@ import type {
   ApplyFixReport,
   RemoveFixReport,
   LogChunk,
-  UnlistenFn,
 } from "../types";
 
 const API_ORIGIN = ""; // same-origin
+const TOKEN_STORAGE_KEY = "installer_access_token";
+
+/** 服务端打印的链接把令牌放在 `#token=`：片段不会随请求发给服务器，
+ * 因此不会出现在反向代理的访问日志里。旧版链接用的 `?token=` 仍然兼容。
+ * 读到后立即从地址栏移除，并只保存在当前标签页的 sessionStorage。 */
 const ACCESS_TOKEN = (() => {
   const url = new URL(window.location.href);
-  const fromUrl = url.searchParams.get("token");
+  const hash = new URLSearchParams(url.hash.replace(/^#/, ""));
+  const fromUrl = hash.get("token") ?? url.searchParams.get("token");
   if (fromUrl) {
     try {
-      sessionStorage.setItem("installer_access_token", fromUrl);
+      sessionStorage.setItem(TOKEN_STORAGE_KEY, fromUrl);
     } catch {
       // The current page still keeps the in-memory token when storage is disabled.
     }
     url.searchParams.delete("token");
-    history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+    hash.delete("token");
+    const rest = hash.toString();
+    history.replaceState(null, "", `${url.pathname}${url.search}${rest ? `#${rest}` : ""}`);
+    return fromUrl;
   }
-  if (fromUrl) return fromUrl;
   try {
-    return sessionStorage.getItem("installer_access_token");
+    return sessionStorage.getItem(TOKEN_STORAGE_KEY);
   } catch {
     return null;
   }
 })();
-
-/** WebSocket 断线重连的退避参数：1s 起步，每次翻倍，最多 30s。 */
-const WS_RETRY_BASE_MS = 1000;
-const WS_RETRY_MAX_MS = 30_000;
 
 function requestHeaders(json = false): Record<string, string> {
   return {
@@ -54,7 +55,10 @@ function requestHeaders(json = false): Record<string, string> {
 
 async function responseError(resp: Response): Promise<Error> {
   if (resp.status === 401) {
-    return new Error("访问未授权，请使用带 ?token=访问令牌 的地址重新打开页面");
+    return new Error("访问未授权，请使用服务端打印的带令牌链接（…/#token=访问令牌）重新打开页面");
+  }
+  if (resp.status === 429) {
+    return new Error("令牌校验失败次数过多，请稍后再试");
   }
   const text = (await resp.text().catch(() => "")).trim();
   return new Error(text || `${resp.status} ${resp.statusText}`.trim());
@@ -92,82 +96,10 @@ async function taskRequest<T>(request: (signal: AbortSignal) => Promise<T>): Pro
   }
 }
 
-function progressSocketUrl(): URL {
-  // `new URL("/ws/progress", origin)` keeps host + port; switching the
-  // protocol from http(s) to ws(s) is the only edit we need.
-  const url = new URL("/ws/progress", window.location.origin);
-  url.protocol = url.protocol.replace(/^http/, "ws");
-  if (ACCESS_TOKEN) url.searchParams.set("token", ACCESS_TOKEN);
-  return url;
-}
-
-/** 打开 `/ws/progress`，断开（服务重启、系统休眠等）后按指数退避自动重连；
- * 调用返回的函数主动取消订阅后不再重连。 */
-function subscribeProgress(cb: (p: DownloadProgress) => void): Promise<UnlistenFn> {
-  let sock: WebSocket | null = null;
-  let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  let attempt = 0;
-  let stopped = false;
-
-  const scheduleReconnect = () => {
-    if (stopped || retryTimer !== null) return;
-    const delay = Math.min(WS_RETRY_BASE_MS * 2 ** attempt, WS_RETRY_MAX_MS);
-    attempt += 1;
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      connect();
-    }, delay);
-  };
-
-  const connect = () => {
-    if (stopped) return;
-    let s: WebSocket;
-    try {
-      s = new WebSocket(progressSocketUrl());
-    } catch {
-      scheduleReconnect();
-      return;
-    }
-    sock = s;
-    s.addEventListener("open", () => {
-      attempt = 0;
-    });
-    s.addEventListener("message", (ev) => {
-      try {
-        cb(JSON.parse(ev.data) as DownloadProgress);
-      } catch {
-        // ignore malformed payloads
-      }
-    });
-    // `error` 之后浏览器总会再派发 `close`，重连统一在 close 里处理。
-    s.addEventListener("close", () => {
-      if (sock !== s) return;
-      sock = null;
-      scheduleReconnect();
-    });
-  };
-
-  connect();
-
-  return Promise.resolve(() => {
-    stopped = true;
-    if (retryTimer !== null) {
-      clearTimeout(retryTimer);
-      retryTimer = null;
-    }
-    const s = sock;
-    sock = null;
-    s?.close();
-  });
-}
-
 export const webApi: ApiTransport = {
   listTools: () => get<ToolDescriptor[]>("/api/tools"),
 
   probeMirrors: () => post<MirrorProbe[]>("/api/mirrors/probe"),
-
-  installTool: (toolId, channel, method, mirror) =>
-    post<InstallReport>("/api/tools/install", { toolId, channel, method, mirror }),
 
   startInstallTask: (toolId, channel, method, mirror) =>
     taskRequest((signal) =>
@@ -185,11 +117,11 @@ export const webApi: ApiTransport = {
 
   removeFixes: (fixIds) => post<RemoveFixReport>("/api/fixes/remove", { fixIds }),
 
-  openPath: async (path) => {
-    await post<void>("/api/open-path", { path });
+  // 文件在运行 Web 服务的机器上，用它的默认程序打开对浏览器这边没有意义；
+  // 服务端也不再提供这个接口，界面在 Web 模式下只展示路径。
+  openPath: async () => {
+    throw new Error("Web 模式不支持打开服务端文件");
   },
-
-  subscribeProgress,
 
   checkPathStatus: (toolId) => get<PathStatus>("/api/path/status", { toolId }),
 

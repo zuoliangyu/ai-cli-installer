@@ -473,14 +473,25 @@
           {#if touchedFiles.length > 0}
             <div class="flex flex-col gap-0.5">
               {#each touchedFiles as path}
-                <button
-                  onclick={() => openFile(path)}
-                  title={path}
-                  class="inline-flex items-center gap-1 self-start font-mono text-[11px] text-success hover:underline break-all text-left"
-                >
-                  <FileText class="w-3 h-3 shrink-0" />
-                  {path}
-                </button>
+                {#if __IS_TAURI__}
+                  <button
+                    onclick={() => openFile(path)}
+                    title={path}
+                    class="inline-flex items-center gap-1 self-start font-mono text-[11px] text-success hover:underline break-all text-left"
+                  >
+                    <FileText class="w-3 h-3 shrink-0" />
+                    {path}
+                  </button>
+                {:else}
+                  <!-- Web 模式下文件在服务端机器上，浏览器这边打不开，只展示路径。 -->
+                  <span
+                    title="文件位于运行 Web 服务的机器上"
+                    class="inline-flex items-center gap-1 self-start font-mono text-[11px] text-success break-all select-all"
+                  >
+                    <FileText class="w-3 h-3 shrink-0" />
+                    {path}
+                  </span>
+                {/if}
               {/each}
             </div>
           {/if}

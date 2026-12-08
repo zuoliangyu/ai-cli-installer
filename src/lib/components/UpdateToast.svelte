@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Bell, ArrowDownToLine, X } from "lucide-svelte";
   import { updateState, downloadAndInstall, dismiss } from "../updateStore";
+  import { installActive } from "../stores";
 </script>
 
 {#if __IS_TAURI__ && $updateState.status === "available" && !$updateState.dismissed}
@@ -31,10 +32,15 @@
       onclick={() => {
         downloadAndInstall();
       }}
-      class="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition-colors"
+      disabled={$installActive}
+      title={$installActive ? "安装任务进行中，完成后再更新" : undefined}
+      class="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
     >
       <ArrowDownToLine class="w-3.5 h-3.5" />
       更新并重启
     </button>
+    {#if $installActive}
+      <p class="text-[11px] text-muted-foreground">安装任务进行中，完成后才能更新（重启会中断安装）。</p>
+    {/if}
   </div>
 {/if}

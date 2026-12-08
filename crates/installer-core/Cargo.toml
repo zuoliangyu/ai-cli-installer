@@ -1,13 +1,15 @@
 [package]
 name = "installer-core"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 rust-version.workspace = true
 description = "Pure-logic core for ai-cli-installer (no Tauri / no HTTP server)"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order: applying a fix must not re-sort every key in the user's
+# settings.json / ~/.claude.json.
+serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.13", features = ["json", "stream"] }

@@ -16,9 +16,11 @@ concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
-# GITHUB_TOKEN needs explicit write permission for `gh release` to work.
+# Read-only by default; only the jobs that talk to the GitHub release get
+# `contents: write`. The build job — which runs npm/cargo build scripts and
+# holds the updater signing key — never sees a writable token.
 permissions:
-  contents: write
+  contents: read
 
 env:
   # Manual runs build the requested tag, not the branch they were started from.
@@ -28,12 +30,15 @@ jobs:
   prepare:
     name: Prepare draft release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.RELEASE_REF }}
+          persist-credentials: false
 
       - name: Resolve tag
         id: resolve
@@ -116,7 +121,17 @@ jobs:
               --verify-tag \
               --draft
           else
-            # Release already exists (re-run scenario) — refresh notes from CHANGELOG
+            # Re-running against an already published release would replace
+            # live installers while latest.json still carries the old
+            # signatures, so users updating mid-run would fail verification.
+            # Only draft releases (a previous run that failed before publish)
+            # may be rebuilt.
+            is_draft=$(gh release view "$TAG" --repo "$REPO" --json isDraft -q .isDraft)
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::Release $TAG is already published; refusing to rebuild it in place. Delete the release (or ship a new version) to rebuild."
+              exit 1
+            fi
+            # Draft re-run — refresh notes from CHANGELOG
             gh release edit "$TAG" \
               --repo "$REPO" \
               --notes-file /tmp/release-notes.md
@@ -125,6 +140,8 @@ jobs:
   build:
     name: Build (${{ matrix.name }})
     needs: prepare
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -151,9 +168,10 @@ jobs:
             updater_arch: x64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.RELEASE_REF }}
+          persist-credentials: false
 
       - name: Install Linux deps
         if: runner.os == 'Linux'
@@ -161,19 +179,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.rust_target }}
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Workspace root holds Cargo.lock + the three members
           # (src-tauri, crates/installer-core, crates/installer-web).
           workspaces: .
           key: ${{ matrix.name }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: 'npm'
@@ -181,30 +199,35 @@ jobs:
       - name: Install frontend deps
         run: npm ci
 
+      # Build the frontend here, without the updater signing key in the
+      # environment: vite plugins and other npm build-time code never get to
+      # read it. tauri.prebuilt.conf.json then drops beforeBuildCommand so the
+      # signing step below doesn't run npm again.
+      - name: Build frontend
+        run: npm run build
+
       - name: Build with tauri-action
         id: tauri
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          args: ${{ matrix.tauri_args }}
+          args: ${{ matrix.tauri_args }} --config src-tauri/tauri.prebuilt.conf.json
           includeUpdaterJson: false
-          # Don't let tauri-action create / upload to release; we manage it
-          # ourselves so generate-latest can compose a merged latest.json.
+          # Don't let tauri-action create / upload to release; the
+          # generate-latest job uploads everything and composes latest.json.
           tagName: ''
 
-      - name: Upload artifacts to release
+      - name: Stage artifacts
         env:
-          GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          REPO: ${{ github.repository }}
           ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
           UPDATER_ARCH: ${{ matrix.updater_arch }}
         shell: bash
         run: |
           VERSION="${TAG#v}"
-          staging=$(mktemp -d)
+          mkdir -p release-staging
           # Strip CR (Windows git-bash) and skip dirs (.app bundles).
           printf '%s' "$ARTIFACT_PATHS" | jq -r '.[]' | tr -d '\r' | while IFS= read -r f; do
             if [ -d "$f" ]; then
@@ -216,21 +239,45 @@ jobs:
             if [ -n "$UPDATER_ARCH" ]; then
               case "$name" in
                 *.app.tar.gz|*.app.tar.gz.sig)
-                  renamed="AI.CLI.Installer_${VERSION}_${UPDATER_ARCH}.app.tar.gz${name##*.app.tar.gz}"
-                  cp "$f" "$staging/$renamed"
-                  f="$staging/$renamed"
+                  name="AI.CLI.Installer_${VERSION}_${UPDATER_ARCH}.app.tar.gz${name##*.app.tar.gz}"
                   ;;
               esac
             fi
+            echo "staging: $f -> $name"
+            cp "$f" "release-staging/$name"
+          done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bundle-${{ matrix.name }}
+          path: release-staging/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  generate-latest:
+    name: Upload assets + latest.json
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: bundle-*
+          path: bundles
+
+      - name: Upload build artifacts to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          find bundles -type f -print0 | while IFS= read -r -d '' f; do
             echo "uploading: $f"
             gh release upload "$TAG" "$f" --repo "$REPO" --clobber
           done
 
-  generate-latest:
-    name: Generate latest.json
-    needs: [prepare, build]
-    runs-on: ubuntu-latest
-    steps:
       - name: Build and upload latest.json
         env:
           GH_TOKEN: ${{ github.token }}
@@ -241,10 +288,15 @@ jobs:
           tmp=$(mktemp -d)
           cd "$tmp"
 
-          # Missing signatures are reported per platform below.
+          # Read signatures back from the release (not the local artifacts):
+          # GitHub rewrites spaces in asset names, and the URL has to match
+          # the uploaded name. Missing signatures are reported per platform.
           gh release download "$TAG" --repo "$REPO" -p '*.sig' || true
           ls -la
           gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name' > assets.txt
+          # Updater dialog shows these notes; use the CHANGELOG section that
+          # prepare wrote into the release body.
+          gh release view "$TAG" --repo "$REPO" --json body -q .body > notes.md
 
           URL_BASE="https://github.com/$REPO/releases/download/$TAG"
           missing=0
@@ -285,7 +337,7 @@ jobs:
           PUB_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           jq -s \
             --arg version "$VERSION" \
-            --arg notes "Release v$VERSION" \
+            --rawfile notes notes.md \
             --arg pub_date "$PUB_DATE" \
             '{version: $version, notes: $notes, pub_date: $pub_date, platforms: add}' \
             platform-*.json > latest.json
@@ -299,14 +351,40 @@ jobs:
     name: Publish release
     needs: [prepare, build, generate-latest]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Mark release as non-draft + latest
+      - name: Publish (latest only for newest stable)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           REPO: ${{ github.repository }}
         run: |
-          gh release edit "$TAG" \
-            --repo "$REPO" \
-            --draft=false \
-            --latest
+          # The updater endpoint is releases/latest/download/latest.json, so
+          # whatever is marked "Latest" is what every installed copy updates
+          # to. Pre-releases (vX.Y.Z-suffix) must never take that slot, and a
+          # manual re-run of an older tag must not take it back either.
+          VERSION="${TAG#v}"
+          case "${VERSION%%+*}" in
+            *-*)
+              echo "pre-release $TAG: publishing without Latest"
+              gh release edit "$TAG" --repo "$REPO" \
+                --draft=false --prerelease --latest=false
+              exit 0
+              ;;
+          esac
+
+          current=$(gh release view --repo "$REPO" --json tagName -q .tagName 2>/dev/null || true)
+          make_latest=true
+          if [ -n "$current" ] && [ "$current" != "$TAG" ]; then
+            cur="${current#v}"
+            cur="${cur%%+*}"
+            new="${VERSION%%+*}"
+            newest=$(printf '%s\n%s\n' "$cur" "$new" | sort -V | tail -1)
+            if [ "$newest" != "$new" ] || [ "$cur" = "$new" ]; then
+              echo "::warning::$TAG is not newer than current latest $current; publishing without Latest"
+              make_latest=false
+            fi
+          fi
+          gh release edit "$TAG" --repo "$REPO" \
+            --draft=false --prerelease=false --latest="$make_latest"

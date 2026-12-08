@@ -269,7 +269,7 @@ pub fn start_install_task(
     }
     let request = InstallRequest {
         tool_id,
-        channel: channel.unwrap_or_else(|| "latest".into()),
+        channel: validate_channel(channel)?,
         method: method.unwrap_or_default(),
         mirror,
     };
@@ -298,6 +298,9 @@ pub async fn install_tool(
     method: Option<InstallMethod>,
     mirror: Option<String>,
 ) -> Result<InstallReport> {
+    // Validate before waiting for locks: the channel is spliced into mirror
+    // URL paths and used as a version-cache key.
+    let requested_channel = validate_channel(channel)?;
     let waiting_since = tokio::time::Instant::now();
     let _operation =
         tokio::time::timeout(operation_lock::WAIT_TIMEOUT, state.tool_operations.lock())
@@ -315,7 +318,6 @@ pub async fn install_tool(
     };
     process_operation
         .scope(async {
-            let requested_channel = channel.unwrap_or_else(|| "latest".to_string());
             let method = method.unwrap_or_default();
             let client = state.client.clone();
             match tool_id {
@@ -341,6 +343,23 @@ pub async fn install_tool(
             }
         })
         .await
+}
+
+/// Release channels the mirrors publish. The value goes into URL paths
+/// (`{base}/{channel}`, `channels/{channel}.txt`) and the on-disk version
+/// cache, so anything else — `../`, `?`, `#`, arbitrary strings — is refused.
+const CHANNELS: &[&str] = &["latest", "stable"];
+
+fn validate_channel(channel: Option<String>) -> Result<String> {
+    match channel {
+        None => Ok("latest".into()),
+        Some(c) if CHANNELS.contains(&c.as_str()) => Ok(c),
+        Some(c) => Err(AppError::Other(format!(
+            "未知的安装通道 `{}`，只支持 {}",
+            c.escape_debug(),
+            CHANNELS.join(" / ")
+        ))),
+    }
 }
 
 /// If the caller pinned a specific mirror by name, narrow the list to that
@@ -393,32 +412,28 @@ pub async fn remove_from_path(tool_id: &str, scope: PathScope) -> Result<()> {
     env_manager::remove(&dir, scope).await
 }
 
-/// Open a JSON config file with the system's default associated app.
-/// Whitelisted to `.json` files only — the UI only ever clicks paths produced
-/// by `apply_fixes` / `remove_fixes`, which always write JSON.
+/// Open one of the config files the fixes write with the system's default
+/// associated app. Only the exact paths reported in `touched_files` are
+/// accepted; the input is matched as-is and never canonicalized, so it
+/// can't be used to probe whether arbitrary paths exist or (on Windows) to
+/// make the host connect to a `\\server\share` path.
 pub fn open_path(path: &str) -> Result<()> {
-    let raw = PathBuf::from(path);
-    let canonical = raw
+    let requested = PathBuf::from(path);
+    let Some(target) = fixes::target_file_paths()
+        .into_iter()
+        .find(|known| *known == requested)
+    else {
+        return Err(AppError::Other(
+            "只能打开修复项写入的配置文件（~/.claude/settings.json、~/.claude.json）".into(),
+        ));
+    };
+    let canonical = target
         .canonicalize()
-        .map_err(|e| AppError::Other(format!("path not found: {} ({})", raw.display(), e)))?;
-
-    let metadata = std::fs::metadata(&canonical)
-        .map_err(|e| AppError::Other(format!("stat {}: {}", canonical.display(), e)))?;
-    if !metadata.is_file() {
+        .map_err(|e| AppError::Other(format!("无法打开 {}：{}", target.display(), e)))?;
+    if !canonical.is_file() {
         return Err(AppError::Other(format!(
-            "refusing to open non-file path: {}",
-            canonical.display()
-        )));
-    }
-
-    let ext_ok = canonical
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-    if !ext_ok {
-        return Err(AppError::Other(format!(
-            "refusing to open non-json path: {}",
-            canonical.display()
+            "{} 不是普通文件，已拒绝打开",
+            target.display()
         )));
     }
 
@@ -669,6 +684,28 @@ mod tests {
             strip_verbatim_prefix(std::path::Path::new(&volume)),
             PathBuf::from(&volume)
         );
+    }
+
+    #[test]
+    fn open_path_only_accepts_fix_targets() {
+        for bad in [
+            "C:\\Windows\\win.ini",
+            "\\\\attacker\\share\\a.json",
+            "/etc/passwd",
+            "../.claude.json",
+        ] {
+            let err = open_path(bad).unwrap_err().to_string();
+            assert!(err.contains("只能打开"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn only_known_channels_are_accepted() {
+        assert_eq!(validate_channel(None).unwrap(), "latest");
+        assert_eq!(validate_channel(Some("stable".into())).unwrap(), "stable");
+        for bad in ["", "Latest", "../../x", "latest?x=1", "latest#", "beta"] {
+            assert!(validate_channel(Some(bad.into())).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

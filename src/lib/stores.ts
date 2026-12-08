@@ -1,4 +1,4 @@
-import { writable, get } from "svelte/store";
+import { writable, derived, get } from "svelte/store";
 import type {
   ToolDescriptor,
   MirrorProbe,
@@ -72,6 +72,15 @@ export const DEFAULT_INSTALL_STATE: ToolInstallState = Object.freeze({
 
 /** 按 tool_id 存储的安装状态。 */
 export const installStates = writable<Record<string, ToolInstallState>>({});
+
+/** 是否有安装任务排队或进行中。更新并重启会结束当前进程（Windows 上连同
+ * Job Object 里的 npm/安装子进程一起），这时必须先等安装结束。 */
+export const installActive = derived(installStates, (all) =>
+  Object.values(all).some(
+    // busy 覆盖「已提交、后端尚未返回任务」的窗口期
+    (s) => s.busy || s.taskStatus === "queued" || s.taskStatus === "running"
+  )
+);
 
 export function getInstallState(toolId: string): ToolInstallState {
   return get(installStates)[toolId] ?? DEFAULT_INSTALL_STATE;

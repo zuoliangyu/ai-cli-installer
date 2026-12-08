@@ -12,8 +12,10 @@ pub struct Config {
     #[arg(long, default_value_t = 3210, env = "INSTALLER_PORT")]
     pub port: u16,
 
-    /// Access token required by API and WebSocket requests. Mandatory when
-    /// binding to a non-loopback host; a random one is generated otherwise.
+    /// Access token required by every API request. Mandatory when binding
+    /// to a non-loopback host; a random one is generated otherwise. Prefer
+    /// the `INSTALLER_TOKEN` environment variable: a command-line argument
+    /// is visible to other local users in the process list.
     #[arg(long, env = "INSTALLER_TOKEN")]
     pub token: Option<String>,
 
@@ -28,14 +30,26 @@ pub struct Config {
     pub allowed_hosts: Vec<String>,
 }
 
+/// Minimum length of an operator-chosen token. The generated one is 64 hex
+/// characters.
+pub const MIN_TOKEN_LEN: usize = 16;
+
 impl Config {
     pub fn validate(&self) -> Result<(), String> {
-        if is_loopback_host(&self.host) {
-            return Ok(());
-        }
         match self.configured_token() {
-            Some(token) if token.len() >= 16 => Ok(()),
-            _ => Err("非本机监听必须通过 --token 或 INSTALLER_TOKEN 提供至少 16 位访问令牌".into()),
+            // Loopback binds are reachable by every local user, so a weak
+            // explicit token is refused there too.
+            Some(token) if token.chars().count() < MIN_TOKEN_LEN => Err(format!(
+                "访问令牌至少需要 {MIN_TOKEN_LEN} 个字符；不设置 INSTALLER_TOKEN 时会自动生成随机令牌"
+            )),
+            Some(token) if is_trivial_token(token) => Err(
+                "访问令牌过于简单（只由同一个字符或连续字符组成），请换一个随机字符串".into(),
+            ),
+            Some(_) => Ok(()),
+            None if is_loopback_host(&self.host) => Ok(()),
+            None => Err(format!(
+                "非本机监听必须通过 INSTALLER_TOKEN（或 --token）提供至少 {MIN_TOKEN_LEN} 位访问令牌"
+            )),
         }
     }
 
@@ -56,7 +70,10 @@ impl Config {
             format!("[::1]:{port}"),
         ];
         let bind = self.host.trim();
-        if !is_loopback_host(bind) && !is_unspecified_host(bind) {
+        // Any concrete bind address (including other loopback addresses
+        // such as 127.0.0.2, which the startup link prints) must be accepted
+        // as Host; duplicates of the defaults are removed below.
+        if !is_unspecified_host(bind) {
             hosts.push(with_port(bind, port));
         }
         for entry in &self.allowed_hosts {
@@ -84,6 +101,16 @@ impl Config {
 
 fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || parse_ip(host).is_some_and(|ip| ip.is_loopback())
+}
+
+/// `aaaaaaaaaaaaaaaa`, `0123456789abcdef`-style runs: long enough, but the
+/// first thing anyone would try.
+fn is_trivial_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let same = bytes.iter().all(|b| *b == bytes[0]);
+    let ascending = bytes.windows(2).all(|w| w[1] == w[0].wrapping_add(1));
+    let descending = bytes.windows(2).all(|w| w[1] == w[0].wrapping_sub(1));
+    same || ascending || descending
 }
 
 fn is_unspecified_host(host: &str) -> bool {
@@ -132,7 +159,11 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.token = Some("   short   ".into());
         assert!(cfg.validate().is_err());
-        cfg.token = Some("0123456789abcdef".into());
+        cfg.token = Some("abcdefghijklmnop".into());
+        assert!(cfg.validate().is_err(), "trivial ascending token");
+        cfg.token = Some("aaaaaaaaaaaaaaaa".into());
+        assert!(cfg.validate().is_err(), "single repeated char");
+        cfg.token = Some("k3Jx9-Qm2vT7pLw8".into());
         assert!(cfg.validate().is_ok());
         assert!(is_loopback_host("127.0.0.1"));
         assert!(is_loopback_host("::1"));
@@ -141,9 +172,25 @@ mod tests {
     }
 
     #[test]
+    fn loopback_bind_rejects_weak_explicit_token() {
+        let mut cfg = config("127.0.0.1", &[]);
+        assert!(cfg.validate().is_ok(), "generated token when unset");
+        cfg.token = Some("1".into());
+        assert!(cfg.validate().is_err());
+        cfg.token = Some("k3Jx9-Qm2vT7pLw8".into());
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
     fn loopback_bind_allows_only_loopback_hosts() {
         let hosts = config("127.0.0.1", &[]).allowed_hosts();
         assert_eq!(hosts, ["127.0.0.1:3210", "[::1]:3210", "localhost:3210"]);
+    }
+
+    #[test]
+    fn other_loopback_bind_matches_the_printed_link() {
+        let hosts = config("127.0.0.2", &[]).allowed_hosts();
+        assert!(hosts.contains(&"127.0.0.2:3210".to_string()));
     }
 
     #[test]

@@ -13,6 +13,7 @@
     openDownloadPage,
     dismiss,
   } from "../updateStore";
+  import { installActive } from "../stores";
 
   let isChecking = $derived($updateState.status === "checking");
   let isWorking = $derived(
@@ -92,7 +93,9 @@
         <div class="flex gap-2">
           <button
             onclick={() => downloadAndInstall()}
-            class="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition-colors"
+            disabled={$installActive}
+            title={$installActive ? "安装任务进行中，完成后再更新" : undefined}
+            class="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <ArrowDownToLine class="w-3.5 h-3.5" />
             更新并重启

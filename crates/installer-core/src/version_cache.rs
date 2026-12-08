@@ -102,15 +102,10 @@ fn write_to_disk(map: &ToolMap) {
             return;
         }
     };
-    let tmp = path.with_extension("json.tmp");
-    if let Err(e) = std::fs::write(&tmp, &bytes) {
-        tracing::warn!("version cache: write tmp {} failed: {}", tmp.display(), e);
-        return;
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        tracing::warn!("version cache: rename to {} failed: {}", path.display(), e);
-        // Try to clean up the orphan tmp file; ignore failures.
-        let _ = std::fs::remove_file(&tmp);
+    // Unique temp name + rename: the desktop app and the Web server share
+    // this file, and a fixed `.json.tmp` let their writes clobber each other.
+    if let Err(e) = crate::config_file::atomic_write(&path, &bytes) {
+        tracing::warn!("version cache: write {} failed: {}", path.display(), e);
     }
 }
 

@@ -1,9 +1,8 @@
 //! HTTP route handlers. Each handler is a thin adapter around
-//! `installer_core::app_state` — JSON in, JSON out, with the broadcast sink
-//! adapting to a `ProgressCallback` for the long-running install route.
+//! `installer_core::app_state` — JSON in, JSON out. Install progress is
+//! served by polling `/api/install-tasks`.
 
 use std::future::Future;
-use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Query, State};
@@ -18,10 +17,9 @@ use installer_core::fixes::{ApplyReport, Fix, RemoveReport};
 use installer_core::install_tasks::{InstallTask, TaskSnapshot};
 use installer_core::mirrors::{MirrorList, MirrorProbe};
 use installer_core::npm_installer::NodeInfo;
-use installer_core::progress::{DownloadProgress, ProgressCallback};
 use installer_core::tools::claude_code::ClaudeCode;
 use installer_core::tools::codex::CodexCli;
-use installer_core::tools::{InstallMethod, InstallReport, ToolDescriptor};
+use installer_core::tools::{InstallMethod, ToolDescriptor};
 use installer_core::AppError;
 
 use crate::ServerState;
@@ -58,11 +56,10 @@ impl From<AppError> for ApiError {
 /// `AppError` has no dedicated "bad input" variant; these are the messages
 /// core produces for caller-supplied values (unknown tool / mirror, bad path).
 fn is_input_error(msg: &str) -> bool {
-    const PREFIXES: [&str; 5] = [
+    const PREFIXES: [&str; 4] = [
         "unknown tool",
         "未知镜像",
-        "path not found",
-        "refusing to open",
+        "未知的安装通道",
         "empty patch path",
     ];
     PREFIXES.iter().any(|p| msg.starts_with(p))
@@ -99,10 +96,15 @@ where
 {
     match tokio::spawn(fut).await {
         Ok(result) => result.map_err(ApiError::from),
-        Err(e) => Err(ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("后台任务异常终止：{e}"),
-        }),
+        Err(e) => {
+            // Panic payloads can carry internal paths/state; keep them in the
+            // server log only.
+            tracing::error!("background task failed: {e}");
+            Err(ApiError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: "后台任务异常终止，详情见服务端日志".into(),
+            })
+        }
     }
 }
 
@@ -132,8 +134,9 @@ pub async fn probe_mirrors(State(state): State<ServerState>) -> ApiResult<Json<V
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct InstallToolBody {
+pub struct InstallTaskBody {
     pub tool_id: String,
+    /// `latest` / `stable`; core rejects anything else.
     #[serde(default)]
     pub channel: Option<String>,
     #[serde(default)]
@@ -144,39 +147,13 @@ pub struct InstallToolBody {
     pub mirror: Option<String>,
 }
 
-pub async fn install_tool(
-    State(state): State<ServerState>,
-    body: JsonBody<InstallToolBody>,
-) -> ApiResult<Json<InstallReport>> {
-    let Json(body) = body?;
-    ensure_known_tool(&body.tool_id)?;
-    let tx = state.progress_tx.clone();
-    let progress: ProgressCallback = Arc::new(move |p: DownloadProgress| {
-        let _ = tx.send(p);
-    });
-    let installer = state.installer.clone();
-    detached(async move {
-        app_state::install_tool(
-            &installer,
-            progress,
-            &body.tool_id,
-            body.channel,
-            body.method,
-            body.mirror,
-        )
-        .await
-    })
-    .await
-    .map(Json)
-}
-
 pub async fn list_install_tasks(State(state): State<ServerState>) -> Json<TaskSnapshot> {
     Json(app_state::list_install_tasks(&state.installer))
 }
 
 pub async fn start_install_task(
     State(state): State<ServerState>,
-    body: JsonBody<InstallToolBody>,
+    body: JsonBody<InstallTaskBody>,
 ) -> ApiResult<Json<InstallTask>> {
     let Json(body) = body?;
     Ok(Json(app_state::start_install_task(
@@ -267,20 +244,6 @@ pub async fn remove_from_path(body: JsonBody<PathBody>) -> ApiResult<StatusCode>
 }
 
 #[derive(Deserialize)]
-pub struct OpenPathBody {
-    pub path: String,
-}
-
-pub async fn open_path(body: JsonBody<OpenPathBody>) -> ApiResult<StatusCode> {
-    let Json(body) = body?;
-    if body.path.trim().is_empty() {
-        return Err(ApiError::bad_request("路径不能为空"));
-    }
-    app_state::open_path(&body.path)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
 pub struct LogsQuery {
     /// Accepted (and validated) for parity with Tauri; unused without a log source.
     #[serde(default)]
@@ -316,6 +279,8 @@ mod tests {
         assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
         let mirror = ApiError::from(AppError::Other("未知镜像: `x`。".into()));
         assert_eq!(mirror.status, StatusCode::BAD_REQUEST);
+        let channel = ApiError::from(AppError::Other("未知的安装通道 `x`".into()));
+        assert_eq!(channel.status, StatusCode::BAD_REQUEST);
         let io = ApiError::from(AppError::Install("spawn failed".into()));
         assert_eq!(io.status, StatusCode::INTERNAL_SERVER_ERROR);
         let other = ApiError::from(AppError::Other("no home dir".into()));

@@ -113,6 +113,37 @@ pub async fn download_to_file_limited(
     dest: &Path,
     expected_size: Option<u64>,
 ) -> Result<u64> {
+    let res = download_keeping_partial(
+        client,
+        progress,
+        tool_id,
+        mirror_name,
+        url,
+        dest,
+        expected_size,
+        0,
+    )
+    .await;
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(part_path(dest)).await;
+    }
+    res
+}
+
+/// Like [`download_to_file_limited`], but continues from the first
+/// `start_from` bytes already in `dest.part` and leaves `.part` in place on
+/// failure, so the next mirror can pick up where this one stopped.
+#[allow(clippy::too_many_arguments)]
+async fn download_keeping_partial(
+    client: &reqwest::Client,
+    progress: &ProgressCallback,
+    tool_id: &str,
+    mirror_name: &str,
+    url: &str,
+    dest: &Path,
+    expected_size: Option<u64>,
+    start_from: u64,
+) -> Result<u64> {
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -122,18 +153,22 @@ pub async fn download_to_file_limited(
         header_timeout: PER_MIRROR_TIMEOUT,
         idle_timeout: BODY_IDLE_TIMEOUT,
     };
-    match download_attempts(client, progress, tool_id, mirror_name, url, &part, limits).await {
-        Ok(n) => {
-            tokio::fs::rename(&part, dest).await?;
-            Ok(n)
-        }
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&part).await;
-            Err(e)
-        }
-    }
+    let n = download_attempts(
+        client,
+        progress,
+        tool_id,
+        mirror_name,
+        url,
+        &part,
+        limits,
+        start_from,
+    )
+    .await?;
+    tokio::fs::rename(&part, dest).await?;
+    Ok(n)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_attempts(
     client: &reqwest::Client,
     progress: &ProgressCallback,
@@ -142,10 +177,11 @@ async fn download_attempts(
     url: &str,
     part: &Path,
     limits: DownloadLimits,
+    start_from: u64,
 ) -> Result<u64> {
     let expected = limits.expected;
     let cap = expected.unwrap_or(MAX_UNSIZED_DOWNLOAD);
-    let mut downloaded: u64 = 0;
+    let mut downloaded: u64 = if start_from <= cap { start_from } else { 0 };
     let mut total: Option<u64> = expected;
     let mut last_err: Option<AppError> = None;
 
@@ -156,19 +192,41 @@ async fn download_attempts(
             req = req.header(reqwest::header::RANGE, format!("bytes={}-", downloaded));
         }
 
+        // A fresh attempt that can't connect means this mirror is unreachable:
+        // hand straight back to the caller's mirror chain. While resuming, a
+        // flaky proxy refusing one reconnect is common, so keep the partial
+        // bytes and try again instead of starting the next mirror from 0.
+        let retry_resume = |downloaded: u64| downloaded > 0 && attempt < MAX_ATTEMPTS;
+
         // Header phase is bounded by PER_MIRROR_TIMEOUT, same as send_with_timeout.
         let resp = match tokio::time::timeout(limits.header_timeout, req.send()).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
-                // Connect-level failure: this mirror is unreachable, don't burn
-                // retries on it — hand back to the caller's mirror chain.
+                if retry_resume(downloaded) {
+                    tracing::warn!(
+                        "{} reconnect failed at {} bytes: {}",
+                        mirror_name,
+                        downloaded,
+                        e
+                    );
+                    last_err = Some(e.into());
+                    tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
+                    continue;
+                }
                 return Err(e.into());
             }
             Err(_) => {
-                return Err(AppError::Other(format!(
+                let e = AppError::Other(format!(
                     "{}s timeout waiting for response headers",
                     limits.header_timeout.as_secs()
-                )));
+                ));
+                if retry_resume(downloaded) {
+                    tracing::warn!("{} resume at {} bytes: {}", mirror_name, downloaded, e);
+                    last_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
+                    continue;
+                }
+                return Err(e);
             }
         };
 
@@ -194,7 +252,18 @@ async fn download_attempts(
             )));
             continue;
         }
-        let resp = resp.error_for_status()?;
+        let resp = match resp.error_for_status() {
+            Ok(resp) => resp,
+            Err(e)
+                if e.status().is_some_and(|s| s.is_server_error()) && retry_resume(downloaded) =>
+            {
+                tracing::warn!("{} resume at {} bytes: {}", mirror_name, downloaded, e);
+                last_err = Some(e.into());
+                tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
 
         // 206 means our Range was honored and we should append; anything else
         // (typically 200) means the server is resending from the start, so reset.
@@ -348,7 +417,12 @@ fn unsatisfied_range_total(resp: &reqwest::Response) -> Option<u64> {
 /// - download errors **and** checksum mismatches both fall through to the
 ///   next mirror (a single tampered / truncated proxy must not abort the
 ///   install while healthy mirrors remain);
-/// - the staged file is deleted after every failed candidate.
+/// - bytes a failed mirror already delivered stay in `dest.part` and the
+///   next mirror is asked to resume from there (same asset, and the SHA256
+///   check covers the stitched file). If that stitched file fails the check,
+///   the mirror gets one clean retry from byte 0;
+/// - the staged file is deleted after every failed checksum, and the
+///   partial is deleted once no candidate is left.
 ///
 /// Returns the name of the mirror that delivered the verified file.
 pub async fn download_verified(
@@ -361,37 +435,101 @@ pub async fn download_verified(
     dest: &Path,
 ) -> Result<String> {
     crate::mirrors::order_downloads(&mut candidates);
+    let part = part_path(dest);
+    // Never stitch onto bytes from an earlier, unrelated run.
+    let _ = tokio::fs::remove_file(&part).await;
     let mut last_err: Option<AppError> = None;
     for (mirror, url) in candidates {
         tracing::info!("download attempt via {}: {}", mirror, url);
-        let res = download_to_file_limited(
+        let inherited = tokio::fs::metadata(&part)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let mut res = download_and_verify(
             client,
             progress,
             tool_id,
             &mirror,
             &url,
-            dest,
+            expected_sha256,
             expected_size,
+            dest,
+            inherited,
         )
         .await;
-        let res = match res {
-            Ok(_) => verifier::verify(dest, expected_sha256).await,
-            Err(e) => Err(e),
-        };
+        if inherited > 0 && matches!(res, Err(CandidateError::Checksum(_))) {
+            // The stitched file was complete but wrong: the inherited bytes
+            // may be what's bad, so give this mirror a clean run.
+            tracing::warn!(
+                "{}: resumed file failed verification; retrying from 0",
+                mirror
+            );
+            res = download_and_verify(
+                client,
+                progress,
+                tool_id,
+                &mirror,
+                &url,
+                expected_sha256,
+                expected_size,
+                dest,
+                0,
+            )
+            .await;
+        }
         match res {
             Ok(()) => {
                 crate::mirrors::record_download(&mirror, true);
                 return Ok(mirror);
             }
-            Err(e) => {
+            Err(CandidateError::Download(e) | CandidateError::Checksum(e)) => {
                 crate::mirrors::record_download(&mirror, false);
                 tracing::warn!("mirror {} failed: {}", mirror, e);
                 last_err = Some(e);
-                let _ = tokio::fs::remove_file(dest).await;
             }
         }
     }
+    let _ = tokio::fs::remove_file(&part).await;
     Err(last_err.unwrap_or(AppError::AllMirrorsFailed))
+}
+
+enum CandidateError {
+    /// Transfer failed; whatever arrived is still in `.part`.
+    Download(AppError),
+    /// Transfer completed but the SHA256 didn't match; `dest` was deleted.
+    Checksum(AppError),
+}
+
+/// One candidate: download (resuming from `start_from` bytes of `.part`),
+/// then verify.
+#[allow(clippy::too_many_arguments)]
+async fn download_and_verify(
+    client: &reqwest::Client,
+    progress: &ProgressCallback,
+    tool_id: &str,
+    mirror: &str,
+    url: &str,
+    expected_sha256: &str,
+    expected_size: Option<u64>,
+    dest: &Path,
+    start_from: u64,
+) -> std::result::Result<(), CandidateError> {
+    download_keeping_partial(
+        client,
+        progress,
+        tool_id,
+        mirror,
+        url,
+        dest,
+        expected_size,
+        start_from,
+    )
+    .await
+    .map_err(CandidateError::Download)?;
+    verifier::verify(dest, expected_sha256).await.map_err(|e| {
+        let _ = std::fs::remove_file(dest);
+        CandidateError::Checksum(e)
+    })
 }
 
 #[cfg(test)]
@@ -453,6 +591,7 @@ mod tests {
                     header_timeout: Duration::from_secs(1),
                     idle_timeout: Duration::from_millis(400),
                 },
+                0,
             ),
         )
         .await;
@@ -495,6 +634,7 @@ mod tests {
                         header_timeout: Duration::from_millis(100),
                         idle_timeout: Duration::from_millis(100),
                     },
+                    0,
                 ),
             )
             .await;
@@ -660,5 +800,111 @@ mod tests {
         .unwrap();
         assert_eq!(winner, "good");
         assert_eq!(std::fs::read(&dest).unwrap(), good);
+    }
+
+    /// Partial body, then 206 for the rest of `body` from wherever asked.
+    fn partial_server(
+        body: Vec<u8>,
+        first_bytes: usize,
+        then: fn(usize) -> bool,
+    ) -> impl Fn(usize, Option<u64>) -> Vec<u8> {
+        move |idx, range| match (idx, range) {
+            (0, None) => response(
+                "200 OK",
+                &[format!("Content-Length: {}", body.len())],
+                &body[..first_bytes],
+            ),
+            (i, Some(start)) if then(i) => {
+                let start = start as usize;
+                response(
+                    "206 Partial Content",
+                    &[
+                        format!("Content-Length: {}", body.len() - start),
+                        format!(
+                            "Content-Range: bytes {}-{}/{}",
+                            start,
+                            body.len() - 1,
+                            body.len()
+                        ),
+                    ],
+                    &body[start..],
+                )
+            }
+            _ => response(
+                "503 Service Unavailable",
+                &["Content-Length: 0".into()],
+                b"",
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_survives_a_failed_reconnect() {
+        let body = data(1000);
+        // Request 1 (first resume) gets a 503, request 2 resumes fine.
+        let url = serve(partial_server(body.clone(), 400, |i| i >= 2)).await;
+        let dest = scratch("reconnect");
+        let n = download_to_file_limited(
+            &reqwest::Client::new(),
+            &crate::progress::noop_progress(),
+            "t",
+            "m",
+            &url,
+            &dest,
+            Some(1000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(n, 1000);
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn next_mirror_resumes_where_the_failed_one_stopped() {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let body = data(1000);
+        let sha = hex::encode(Sha256::digest(&body));
+        // Mirror A delivers 600 bytes and then only 503s.
+        let a = serve(partial_server(body.clone(), 600, |_| false)).await;
+        // Mirror B records where it was asked to start.
+        let asked = std::sync::Arc::new(AtomicU64::new(u64::MAX));
+        let seen = asked.clone();
+        let b_body = body.clone();
+        let b = serve(move |_, range| {
+            let start = range.unwrap_or(0);
+            seen.store(start, Ordering::SeqCst);
+            let start = start as usize;
+            let status = if start > 0 {
+                "206 Partial Content"
+            } else {
+                "200 OK"
+            };
+            response(
+                status,
+                &[
+                    format!("Content-Length: {}", b_body.len() - start),
+                    format!("Content-Range: bytes {}-999/1000", start),
+                ],
+                &b_body[start..],
+            )
+        })
+        .await;
+        let dest = scratch("cross-mirror");
+        let winner = download_verified(
+            &reqwest::Client::new(),
+            &crate::progress::noop_progress(),
+            "t",
+            vec![("resume-a".to_string(), a), ("resume-b".to_string(), b)],
+            &sha,
+            Some(1000),
+            &dest,
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner, "resume-b");
+        assert_eq!(asked.load(Ordering::SeqCst), 600);
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert!(!part_path(&dest).exists());
     }
 }

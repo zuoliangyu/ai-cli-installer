@@ -72,17 +72,92 @@ fn silent_command_path(program: &Path) -> Command {
     c
 }
 
-/// Build a `Command` that spawns `program`. On Windows, wraps in `cmd /c` so
-/// that `.cmd`/`.bat` shims resolve correctly even when launched from a
-/// non-shell parent process. The console window is suppressed.
-pub fn shell_command(program: &str) -> Command {
+/// Build a `Command` that runs `program args...`. On Windows it goes through
+/// `cmd /c` so `.cmd`/`.bat` shims resolve correctly even when launched from
+/// a non-shell parent process (see [`cmd_command`] for how arguments are
+/// kept away from cmd's parser). The console window is suppressed.
+pub fn shell_command<I, S>(program: &str, args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
     if cfg!(windows) {
-        let mut c = silent_command("cmd");
-        c.arg("/c").arg(program);
-        c
+        cmd_command(std::ffi::OsStr::new(program), args)
     } else {
-        Command::new(program)
+        let mut c = Command::new(program);
+        c.args(args);
+        c
     }
+}
+
+/// Prefix for the environment variables [`cmd_command`] passes values in.
+#[cfg(windows)]
+const CMD_ARG_VAR: &str = "AI_CLI_INSTALLER_CMD_ARG";
+
+/// `cmd /d /v:off /s /c ""%V0%" "%V1%" ..."` with every value in its own
+/// environment variable.
+///
+/// Rust quotes arguments with the MSVC rules, which cmd.exe doesn't follow:
+/// `&`, `|`, `^`, `(`, `)` and `%` in a path such as `C:\Users\R&D\...` used
+/// to split or rewrite the command. Here the values never appear in the text
+/// cmd parses: `%VAR%` expansion runs once and is not re-scanned, and the
+/// expanded text sits inside double quotes, where cmd treats those
+/// metacharacters literally (delayed `!` expansion is off via `/v:off`).
+/// Batch shims re-emit them via `%*` still quoted, so they stay literal
+/// there too. Windows paths can't contain `"`.
+#[cfg(windows)]
+fn cmd_command<I, S>(program: &std::ffi::OsStr, args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut c = silent_command("cmd");
+    let mut line = String::from("/d /v:off /s /c \"");
+    let values = std::iter::once(program.to_os_string())
+        .chain(args.into_iter().map(|a| a.as_ref().to_os_string()));
+    for (i, value) in values.enumerate() {
+        if i > 0 {
+            line.push(' ');
+        }
+        if value.is_empty() {
+            // An empty variable counts as undefined and would stay `%VAR%`.
+            line.push_str("\"\"");
+            continue;
+        }
+        let var = format!("{CMD_ARG_VAR}{i}");
+        c.env(&var, quoted_tail_safe(value));
+        line.push_str(&format!("\"%{var}%\""));
+    }
+    line.push('"');
+    c.raw_arg(line);
+    c
+}
+
+/// The value ends up right before a closing `"`; under the MSVC argv rules
+/// the receiving program uses, trailing backslashes there must be doubled or
+/// `C:\dir\` would swallow the quote.
+#[cfg(windows)]
+fn quoted_tail_safe(value: std::ffi::OsString) -> std::ffi::OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let mut wide: Vec<u16> = value.encode_wide().collect();
+    let trailing = wide
+        .iter()
+        .rev()
+        .take_while(|&&u| u == u16::from(b'\\'))
+        .count();
+    wide.extend(std::iter::repeat_n(u16::from(b'\\'), trailing));
+    std::ffi::OsString::from_wide(&wide)
+}
+
+#[cfg(not(windows))]
+fn cmd_command<I, S>(program: &std::ffi::OsStr, args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut c = Command::new(program);
+    c.args(args);
+    c
 }
 
 /// Run `cmd` to completion, capturing stdout/stderr, bounded by `timeout`.
@@ -259,9 +334,7 @@ mod process_tree {
 pub async fn run_executable(path: &Path, args: &[&str]) -> Option<String> {
     let lower = path.to_string_lossy().to_ascii_lowercase();
     let mut cmd = if cfg!(windows) && (lower.ends_with(".cmd") || lower.ends_with(".bat")) {
-        let mut c = silent_command("cmd");
-        c.arg("/c").arg(path);
-        c
+        cmd_command(path.as_os_str(), args)
     } else if cfg!(windows) && lower.ends_with(".ps1") {
         let mut c = silent_command("powershell");
         c.args([
@@ -271,12 +344,14 @@ pub async fn run_executable(path: &Path, args: &[&str]) -> Option<String> {
             "Bypass",
             "-File",
         ])
-        .arg(path);
+        .arg(path)
+        .args(args);
         c
     } else {
-        silent_command_path(path)
+        let mut c = silent_command_path(path);
+        c.args(args);
+        c
     };
-    cmd.args(args);
 
     let output = output_with_timeout(&mut cmd, PROBE_TIMEOUT).await.ok()?;
     if !output.status.success() {
@@ -303,11 +378,38 @@ pub async fn resolve_command_path(command_name: &str) -> Option<PathBuf> {
     if !output.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&output.stdout)
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines = stdout
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(PathBuf::from)
+        .filter(|line| !line.is_empty());
+    if cfg!(windows) {
+        first_runnable_windows_match(lines, std::env::var("PATHEXT").ok().as_deref())
+    } else {
+        lines.into_iter().next().map(PathBuf::from)
+    }
+}
+
+/// `where npm` lists the extensionless sh shim (`...\nodejs\npm`) before
+/// `npm.cmd` in the same directory, but cmd.exe never runs a file without a
+/// PATHEXT extension. Take the first hit cmd would actually execute.
+fn first_runnable_windows_match<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    pathext: Option<&str>,
+) -> Option<PathBuf> {
+    let pathext = pathext
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let exts: Vec<String> = pathext
+        .split(';')
+        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+    lines.map(PathBuf::from).find(|p| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| exts.contains(&e.to_ascii_lowercase()))
+    })
 }
 
 /// Resolve `command_name` then run `<resolved> --version` (or any args). On
@@ -458,10 +560,10 @@ mod tests {
 
     #[tokio::test]
     async fn successful_command_preserves_output() {
+        // cmd builtins can't be quoted, so exercise the wrapper with an
+        // external program on Windows.
         let mut command = if cfg!(windows) {
-            let mut command = shell_command("echo");
-            command.arg("process-tree-ok");
-            command
+            shell_command("where", ["cmd"])
         } else {
             let mut command = Command::new("printf");
             command.arg("process-tree-ok");
@@ -471,9 +573,59 @@ mod tests {
             .await
             .unwrap();
         assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+        if cfg!(windows) {
+            assert!(stdout.contains("cmd.exe"), "{stdout}");
+        } else {
+            assert_eq!(stdout.trim(), "process-tree-ok");
+        }
+    }
+
+    #[test]
+    fn where_output_skips_extensionless_shims() {
+        let out = [
+            r"C:\Program Files\nodejs\npm",
+            r"C:\Program Files\nodejs\npm.cmd",
+            r"C:\Users\a\AppData\Roaming\npm\npm.CMD",
+        ];
+        assert_eq!(
+            first_runnable_windows_match(out.into_iter(), Some(".COM;.EXE;.BAT;.CMD")),
+            Some(PathBuf::from(r"C:\Program Files\nodejs\npm.cmd"))
+        );
+        assert_eq!(
+            first_runnable_windows_match([r"C:\x\claude.exe"].into_iter(), None),
+            Some(PathBuf::from(r"C:\x\claude.exe"))
+        );
+        assert_eq!(
+            first_runnable_windows_match([r"C:\x\claude"].into_iter(), None),
+            None
+        );
+    }
+
+    /// Paths with cmd metacharacters (`C:\Users\R&D`) used to be split by
+    /// cmd.exe, so `npm install -g <tgz>` and the `.cmd` version probe failed.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cmd_shims_survive_metacharacters_in_paths_and_args() {
+        let fixture = Fixture::new("cmd-meta");
+        let dir = fixture.0.join("R&D (x) 100% ^a !b");
+        std::fs::create_dir(&dir).unwrap();
+        let shim = dir.join("probe.cmd");
+        // `%1` keeps the quotes the caller added, so `&` stays literal here.
+        std::fs::write(&shim, "@echo off\r\necho(%1 %2\r\n").unwrap();
+        let out = run_executable(&shim, &["a&b|c", r"C:\dir with space\"])
+            .await
+            .expect("shim with metacharacters in its path should run");
+        assert_eq!(out.trim(), r#""a&b|c" "C:\dir with space\\""#);
+
+        let mut direct = shell_command(shim.to_str().unwrap(), ["%PATH%", "x&y"]);
+        let output = output_with_timeout(&mut direct, Duration::from_secs(5))
+            .await
+            .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
-            "process-tree-ok"
+            "\"%PATH%\" \"x&y\""
         );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
