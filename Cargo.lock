@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "ai-cli-installer"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "installer-core",
  "serde",
@@ -2160,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "installer-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "dirs",
  "futures-util",
@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "installer-web"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "axum",
  "clap",

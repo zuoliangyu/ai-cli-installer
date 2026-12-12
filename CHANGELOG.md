@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-12
+
+紧急修复 v0.8.0 桌面安装包无法使用的问题。
+
+> **v0.8.0 桌面版用户请手动下载本版覆盖安装**：v0.8.0 的桌面版被打入了 Web 版前端，自动更新检查同样失效，无法通过应用内更新升级到本版。Web 版（installer-web）不受影响。
+
+### 修复
+
+- 桌面端启动即显示"初始化失败：Unexpected token '<', "<!DOCTYPE "... is not valid JSON"、镜像测速失败、无法检查更新。原因是 v0.8.0 发布流程在 tauri-action 之外单独执行 `npm run build`，构建时缺少 `TAURI_ENV_PLATFORM`，前端被编译成 Web 模式，向 `/api/*` 发请求并拿到 `index.html`。
+
+### 变更
+
+- 新增 `npm run build:tauri`（`vite build --mode tauri`），显式构建桌面前端；`tauri build` 的 `beforeBuildCommand` 与发布流程都改用它，`npm run build` / `build:web` 仍产出 Web 版前端。
+- 发布流程在打包前校验 `dist/` 是桌面模式产物（包含 Tauri 命令、不含 `/api/tools`），否则中止发布。
+
 ## [0.8.0] - 2026-12-08
 
 本版根据一次全面代码审查做安全与稳定性加固，覆盖发布流程、核心安装逻辑、Web 服务和前端。

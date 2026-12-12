@@ -203,8 +203,21 @@ jobs:
       # environment: vite plugins and other npm build-time code never get to
       # read it. tauri.prebuilt.conf.json then drops beforeBuildCommand so the
       # signing step below doesn't run npm again.
+      # Must be build:tauri — plain `npm run build` produces the Web-mode
+      # frontend (fetches /api/*), which is what broke the 0.8.0 desktop app.
       - name: Build frontend
-        run: npm run build
+        run: npm run build:tauri
+
+      # Guard: the desktop bundle must contain the Tauri transport and not the
+      # Web one (each build tree-shakes the other out), otherwise the wrong
+      # frontend is about to be packaged.
+      - name: Verify desktop frontend
+        shell: bash
+        run: |
+          if ! grep -rqF 'list_tools' dist/assets || grep -rqF '/api/tools' dist/assets; then
+            echo "::error::dist/ is not a Tauri-mode build; run npm run build:tauri"
+            exit 1
+          fi
 
       - name: Build with tauri-action
         id: tauri

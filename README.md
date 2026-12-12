@@ -2,9 +2,11 @@
 
 为 Claude Code / Codex CLI 提供镜像加速下载与一键安装的桌面应用，同时也能作为本地 / 远程 Web 服务运行。Tauri + Svelte 5 + Rust。
 
-当前版本：**v0.8.0**
+当前版本：**v0.8.1**
 
-本版重点是安全与稳定性加固：发布流程不再把预发布或旧版本推给自动更新，远程修复项和安装通道收紧为白名单，Web 令牌改走 `#` 片段并对失败限速；同时修复 Windows 特殊字符路径下的 npm 安装、非 UTF-8 配置文件被改写、跨进程写配置丢失修改等问题，下载中断后可跨镜像续传。完整变更见 [CHANGELOG](CHANGELOG.md)。
+本版修复 v0.8.0 桌面安装包误打入 Web 版前端的问题（启动即报"初始化失败：Unexpected token '<'"、镜像测速失败）。v0.8.0 的桌面版同时无法检查和接收自动更新，**请从 [Releases](https://github.com/zuoliangyu/ai-cli-installer/releases) 手动下载 v0.8.1 覆盖安装**。完整变更见 [CHANGELOG](CHANGELOG.md)。
+
+> v0.8.0 重点是安全与稳定性加固：发布流程不再把预发布或旧版本推给自动更新，远程修复项和安装通道收紧为白名单，Web 令牌改走 `#` 片段并对失败限速；同时修复 Windows 特殊字符路径下的 npm 安装、非 UTF-8 配置文件被改写、跨进程写配置丢失修改等问题，下载中断后可跨镜像续传。
 
 > v0.8.0 移除了未使用的 Web 接口 `/api/tools/install`、`/ws/progress`、`/api/open-path`，安装请改用 `/api/install-tasks`；显式配置的 Web 访问令牌在本机监听时也需至少 16 位。
 
@@ -178,6 +180,8 @@ npm run tauri build
 
 产物在 `target/release/bundle/`（Cargo workspace 输出在仓库根 `target/`）。
 
+`tauri build` 会通过 `beforeBuildCommand` 执行 `npm run build:tauri`（`vite build --mode tauri`）。单独预构建桌面前端时也必须用 `build:tauri`：`npm run build` / `build:web` 产出的是 Web 版前端，打进桌面包后会请求 `/api/*` 并报 `Unexpected token '<'`。
+
 ### Web 服务器二进制
 
 ```sh
@@ -192,6 +196,7 @@ npm run build:web && cargo build -p installer-web --release
 # 桌面端开发 / 构建
 npm run tauri dev
 npm run tauri build
+npm run build:tauri      # 只构建桌面前端（vite --mode tauri）
 
 # Web 端开发 / 运行
 npm run dev              # vite dev（独立前端，用于调样式）
